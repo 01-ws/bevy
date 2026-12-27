@@ -62,7 +62,6 @@ use bevy_render::{
     Extract, ExtractSchedule, GpuResourceAppExt, Render, RenderApp, RenderStartup, RenderSystems,
 };
 use bevy_shader::{Shader, ShaderDefVal, ShaderRef};
-use bevy_utils::Parallel;
 use core::{hash::Hash, marker::PhantomData};
 use derive_more::derive::From;
 use smallvec::SmallVec;
@@ -728,7 +727,6 @@ pub fn check_entities_needing_specialization<M>(
             With<MeshMaterial2d<M>>,
         ),
     >,
-    mut par_local: Local<Parallel<Vec<Entity>>>,
     mut entities_needing_specialization: ResMut<EntitiesNeedingSpecialization<M>>,
     mut removed_mesh_2d_components: RemovedComponents<Mesh2d>,
     mut removed_mesh_material_2d_components: RemovedComponents<MeshMaterial2d<M>>,
@@ -739,10 +737,14 @@ pub fn check_entities_needing_specialization<M>(
     entities_needing_specialization.removed.clear();
 
     // Gather all entities that need their specializations regenerated.
-    needs_specialization
-        .par_iter()
-        .for_each(|entity| par_local.borrow_local_mut().push(entity));
-    par_local.drain_into(&mut entities_needing_specialization.changed);
+    //
+    // bevy-render-targets patch: on this thread, as the same system for 3D meshes
+    // (`bevy_pbr::material::check_entities_needing_specialization`) does it. The parallel pass
+    // that stood here was a task for every few entities (Bevy cuts by the largest table's rows
+    // over the threads of the pool), to find, on all but a few frames, nothing.
+    entities_needing_specialization
+        .changed
+        .extend(needs_specialization.iter());
 
     // All entities that removed their `Mesh2d` or `MeshMaterial2d` components
     // need to have their specializations removed as well.
@@ -1475,7 +1477,11 @@ pub fn mark_2d_meshes_as_changed_if_their_materials_changed<M>(
     M: Material2d,
 {
     // Mark meshes corresponding to changed materials.
-    queries.p0().par_iter_mut().for_each(|mut mesh| {
+    //
+    // bevy-render-targets patch: on this thread. On all but a few frames no material has
+    // changed and the pass finds nothing, and as a parallel pass it was a task for every few
+    // entities all the same.
+    queries.p0().iter_mut().for_each(|mut mesh| {
         mesh.set_changed();
     });
 
