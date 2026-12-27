@@ -1,4 +1,4 @@
-use crate::core_2d::Opaque2d;
+use crate::core_2d::{Opaque2d, Transparent2d};
 use bevy_ecs::prelude::*;
 use bevy_log::error;
 #[cfg(feature = "trace")]
@@ -6,13 +6,18 @@ use bevy_log::info_span;
 use bevy_render::{
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
-    render_phase::ViewBinnedRenderPhases,
+    render_phase::{ViewBinnedRenderPhases, ViewSortedRenderPhases},
     render_resource::{RenderPassDescriptor, StoreOp},
     renderer::{RenderContext, ViewQuery},
     view::{ExtractedView, ViewDepthStencilTexture, ViewTarget},
 };
 
 use super::AlphaMask2d;
+
+/// bevy-render-targets patch: `false` records the opaque 2D pass in every
+/// frame as upstream does, for one run measured both ways.
+pub static OPAQUE_2D_PASS_WITHOUT_DRAWS_IS_SKIPPED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
 
 pub fn main_opaque_pass_2d(
     world: &World,
@@ -24,6 +29,9 @@ pub fn main_opaque_pass_2d(
     )>,
     opaque_phases: Res<ViewBinnedRenderPhases<Opaque2d>>,
     alpha_mask_phases: Res<ViewBinnedRenderPhases<AlphaMask2d>>,
+    // bevy-render-targets patch: read to know whether the pass that follows
+    // this one will be recorded.
+    transparent_phases: Res<ViewSortedRenderPhases<Transparent2d>>,
     mut ctx: RenderContext,
 ) {
     let view_entity = view.entity();
@@ -35,6 +43,24 @@ pub fn main_opaque_pass_2d(
     ) else {
         return;
     };
+
+    // bevy-render-targets patch: a pass with nothing to draw is not recorded
+    // when the transparent pass will be. Upstream began it for its clear alone,
+    // which cost the frame an encoder and a pass; the view's colour and depth
+    // are cleared by whichever pass asks for them first
+    // (`ColorAttachment::get_attachment`), so the transparent pass, which is
+    // recorded whenever it has an item, clears them instead. With no
+    // transparent item either this pass stays, so that the view is still
+    // cleared before it is written to the window.
+    if OPAQUE_2D_PASS_WITHOUT_DRAWS_IS_SKIPPED.load(core::sync::atomic::Ordering::Relaxed)
+        && opaque_phase.is_empty()
+        && alpha_mask_phase.is_empty()
+        && transparent_phases
+            .get(&extracted_view.retained_view_entity)
+            .is_some_and(|transparent_phase| !transparent_phase.items.is_empty())
+    {
+        return;
+    }
 
     #[cfg(feature = "trace")]
     let _span = info_span!("main_opaque_pass_2d").entered();

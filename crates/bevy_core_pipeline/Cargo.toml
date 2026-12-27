@@ -63,3 +63,11 @@ root = "src"
 constants = { path = "../../constants" }
 bevy_render = { path = "../bevy_render" }
 bevy_pbr = { path = "../bevy_pbr" }
+
+# Mythics: marks this crate as the changed one, so that a build can say which
+# crates it is made of, and is the one place it and the engine both see. The
+# crate is the engine's (engine/crates/mythics_patches in the project folder,
+# beside which this repository is checked out as third_party/bevy).
+[dependencies.mythics_patches]
+path = "../../../../engine/crates/mythics_patches"
+features = ["bevy_core_pipeline"]

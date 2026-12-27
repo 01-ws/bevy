@@ -117,3 +117,32 @@ pub fn main_transparent_pass_3d(
         ctx.command_encoder().begin_render_pass(&pass_descriptor);
     }
 }
+
+/// bevy-render-targets patch: the multisampled picture is resolved once.
+///
+/// The end of the main pass. The opaque pass, the sky and the transmissive
+/// pass leave a multisampled picture unresolved; the transparent pass
+/// resolves it when it has something to draw, and where it has not, this
+/// does, by a pass with nothing in it. Everything after the main pass reads
+/// the resolved picture as before.
+pub fn resolve_main_pass_3d(view: ViewQuery<&ViewTarget>, mut ctx: RenderContext) {
+    let target = view.into_inner();
+    let Some(attachment) = target.take_unresolved_color_attachment() else {
+        return;
+    };
+    let diagnostics = ctx.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+    let time_span = diagnostics.time_span(ctx.command_encoder(), "resolve_main_pass_3d");
+    drop(
+        ctx.command_encoder()
+            .begin_render_pass(&RenderPassDescriptor {
+                label: Some("resolve_main_pass_3d"),
+                color_attachments: &[Some(attachment)],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            }),
+    );
+    time_span.end(ctx.command_encoder());
+}

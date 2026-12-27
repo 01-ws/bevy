@@ -162,6 +162,10 @@ impl Plugin for Core3dPlugin {
                     (main_opaque_pass_3d, main_transparent_pass_3d)
                         .chain()
                         .in_set(Core3dSystems::MainPass),
+                    // bevy-render-targets patch: the multisampled picture is resolved once.
+                    resolve_main_pass_3d
+                        .after(main_transparent_pass_3d)
+                        .in_set(Core3dSystems::MainPass),
                     tonemapping.in_set(Core3dSystems::PostProcess),
                     upscaling.after(Core3dSystems::PostProcess),
                 ),

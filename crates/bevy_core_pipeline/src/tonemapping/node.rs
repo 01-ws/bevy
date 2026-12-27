@@ -17,9 +17,14 @@ use bevy_render::{
 use super::{get_lut_bindings, Tonemapping};
 
 /// Cached bind group state for tonemapping.
+// bevy-render-targets patch: up to four bind groups are kept. Upstream kept
+// one. The source is one of the view's two main textures by turns, and which
+// one a frame starts on carries over from the frame before, so with an odd
+// number of post-process writes a frame the source was the other texture every
+// frame and the one kept bind group was made again every frame.
 #[derive(Default)]
 pub struct TonemappingBindGroupCache {
-    cached: Option<(BufferId, TextureViewId, TextureViewId, BindGroup)>,
+    cached: Vec<(BufferId, TextureViewId, TextureViewId, BindGroup)>,
     last_tonemapping: Option<Tonemapping>,
 }
 
@@ -65,18 +70,20 @@ pub fn tonemapping(
     let tonemapping_changed = cache.last_tonemapping != Some(*tonemapping);
     if tonemapping_changed {
         cache.last_tonemapping = Some(*tonemapping);
+        cache.cached.clear();
     }
 
-    let bind_group = match &mut cache.cached {
-        Some((buffer_id, texture_id, lut_id, bind_group))
-            if view_uniforms_id == *buffer_id
-                && source.id() == *texture_id
-                && *lut_id != fallback_image.d3.texture_view.id()
-                && !tonemapping_changed =>
-        {
-            bind_group
-        }
-        cached => {
+    let source_id = source.id();
+    let fallback_lut_id = fallback_image.d3.texture_view.id();
+    let kept = cache
+        .cached
+        .iter()
+        .position(|(buffer_id, texture_id, lut_id, _)| {
+            view_uniforms_id == *buffer_id && source_id == *texture_id && *lut_id != fallback_lut_id
+        });
+    let kept = match kept {
+        Some(kept) => kept,
+        None => {
             let lut_bindings =
                 get_lut_bindings(&gpu_images, &tonemapping_luts, tonemapping, &fallback_image);
 
@@ -92,15 +99,18 @@ pub fn tonemapping(
                 )),
             );
 
-            let (_, _, _, bind_group) = cached.insert((
-                view_uniforms_id,
-                source.id(),
-                lut_bindings.0.id(),
-                bind_group,
-            ));
-            bind_group
+            // Two for each view that is tonemapped; more than four are other
+            // textures (a window resized), and the old ones are let go.
+            if cache.cached.len() >= 4 {
+                cache.cached.clear();
+            }
+            cache
+                .cached
+                .push((view_uniforms_id, source_id, lut_bindings.0.id(), bind_group));
+            cache.cached.len() - 1
         }
     };
+    let bind_group = &cache.cached[kept].3;
 
     let pass_descriptor = RenderPassDescriptor {
         label: Some("tonemapping"),

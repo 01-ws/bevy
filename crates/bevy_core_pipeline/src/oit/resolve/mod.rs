@@ -59,7 +59,13 @@ impl Plugin for OitResolvePlugin {
                 Render,
                 (
                     queue_oit_resolve_pipeline.in_set(RenderSystems::Queue),
-                    prepare_oit_resolve_bind_group.in_set(RenderSystems::PrepareBindGroups),
+                    // bevy-render-targets patch: only while a camera asks for
+                    // order-independent transparency. It made a bind group of the
+                    // stand-in buffers and inserted it as a resource every frame,
+                    // in an app that never uses the technique.
+                    prepare_oit_resolve_bind_group
+                        .in_set(RenderSystems::PrepareBindGroups)
+                        .run_if(any_with_component::<OrderIndependentTransparencySettings>),
                 ),
             )
             .insert_resource(OitResolvePipeline::new());

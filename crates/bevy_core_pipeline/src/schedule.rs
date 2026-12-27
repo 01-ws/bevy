@@ -136,10 +136,13 @@ pub struct RootNonCameraView(#[reflect(ignore)] pub InternedScheduleLabel);
 pub fn camera_driver(
     world: &mut World,
     state: &mut SystemState<Query<(MainEntity, &ExtractedWindow)>>,
+    // bevy-render-targets patch: the query is kept from one frame to the next.
+    // `World::query_filtered` built a new one every frame, matching every
+    // archetype of the render world again.
+    auxiliary_views: &mut QueryState<Entity, With<RootNonCameraView>>,
 ) {
     // Gather up all cameras and auxiliary views not associated with a camera.
     let root_views: Vec<_> = {
-        let mut auxiliary_views = world.query_filtered::<Entity, With<RootNonCameraView>>();
         let sorted = world.resource::<SortedCameras>();
         auxiliary_views
             .iter(world)
@@ -271,27 +274,41 @@ pub(crate) fn submit_pending_command_buffers(
     world: &mut World,
     state: &mut SystemState<(ResMut<PendingCommandBuffers>, Res<RenderQueue>)>,
 ) {
+    // bevy-render-targets patch: which render world this is, for the hand-over below.
+    let world_number = mythics_patches::world_number(&world.id());
     let (mut pending, queue) = state.get_mut(world).unwrap();
     #[cfg(feature = "trace")]
     let buffer_count = pending.len();
+    // bevy-render-targets patch: finishing the frame's encoders, timed apart
+    // from the submission that follows.
+    let since = mythics_patches::clock_start();
     let mut buffers = pending.finish().peekable();
+    mythics_patches::clock(0, since);
 
     if buffers.peek().is_some() {
         #[cfg(feature = "trace")]
         let _span = info_span!("queue_submit", count = buffer_count).entered();
-        queue.submit(buffers);
+        // bevy-render-targets patch: what the submission can be waited on by is
+        // handed on. The engine's frame pacing submitted a second time, empty,
+        // every frame, only to have one.
+        let index = queue.submit(buffers);
+        mythics_patches::hand_frame_submission(world_number, std::sync::Arc::new(index));
     }
 }
 
-pub(crate) fn handle_uncovered_swap_chains(world: &mut World) {
+pub(crate) fn handle_uncovered_swap_chains(
+    world: &mut World,
+    // bevy-render-targets patch: the query is kept from one frame to the next.
+    // `World::query` built a new one every frame.
+    windows: &mut QueryState<(MainEntity, &'static ExtractedWindow)>,
+) {
     let windows_to_clear: Vec<_> = {
         let clear_color = world.resource::<ClearColor>().0.to_linear();
         let Some(camera_windows) = world.remove_resource::<CameraWindows>() else {
             return;
         };
 
-        world
-            .query::<(MainEntity, &ExtractedWindow)>()
+        windows
             .iter(world)
             .filter_map(|(window_entity, window)| {
                 if camera_windows.0.contains(&window_entity.entity()) {

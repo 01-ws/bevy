@@ -1,6 +1,6 @@
 use crate::{blit::BlitPipeline, upscaling::ViewUpscalingPipeline};
 use bevy_camera::{CameraOutputMode, ClearColor, ClearColorConfig};
-use bevy_ecs::prelude::*;
+use bevy_ecs::{entity::EntityHashMap, prelude::*};
 use bevy_render::{
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
@@ -9,9 +9,17 @@ use bevy_render::{
     view::ViewTarget,
 };
 
+// bevy-render-targets patch: the kept bind groups are held for each view, two
+// a view. Upstream kept one for the system. A view's main texture is one of
+// two by turns (`ViewTarget::post_process_write`), and which one a frame ends
+// on carries over to the next frame, so a camera with an odd number of such
+// writes a frame (tonemapping alone, say) ends on the other texture every
+// frame and the one kept bind group was made again every frame; and two
+// cameras that do not share a main texture (a world camera and an interface
+// camera) each replaced the other's.
 #[derive(Default)]
 pub struct UpscalingBindGroupCache {
-    cached: Option<(TextureViewId, BindGroup)>,
+    cached: EntityHashMap<Vec<(TextureViewId, BindGroup)>>,
 }
 
 pub fn upscaling(
@@ -20,12 +28,16 @@ pub fn upscaling(
         &ViewUpscalingPipeline,
         Option<&ExtractedCamera>,
     )>,
+    // bevy-render-targets patch: the views there are, to let go of the bind
+    // groups of one that is gone.
+    views: Query<(), With<ViewTarget>>,
     pipeline_cache: Res<PipelineCache>,
     blit_pipeline: Res<BlitPipeline>,
     clear_color_global: Res<ClearColor>,
     mut cache: Local<UpscalingBindGroupCache>,
     mut ctx: RenderContext,
 ) {
+    let view_entity = view.entity();
     let (target, upscaling_target, camera) = view.into_inner();
 
     let clear_color = if let Some(camera) = camera {
@@ -46,18 +58,28 @@ pub fn upscaling(
     // texture to be upscaled to the output texture
     let main_texture_view = target.main_texture_view();
 
-    let bind_group = match &mut cache.cached {
-        Some((id, bind_group)) if main_texture_view.id() == *id => bind_group,
-        cached => {
-            let bind_group = blit_pipeline.create_bind_group(
-                ctx.render_device(),
-                main_texture_view,
-                &pipeline_cache,
-            );
-
-            let (_, bind_group) = cached.insert((main_texture_view.id(), bind_group));
-            bind_group
+    let main_texture_view_id = main_texture_view.id();
+    let kept = cache.cached.entry(view_entity).or_default();
+    if !kept.iter().any(|(id, _)| *id == main_texture_view_id) {
+        let bind_group = blit_pipeline.create_bind_group(
+            ctx.render_device(),
+            main_texture_view,
+            &pipeline_cache,
+        );
+        // A third texture is a new target (the window was resized): the bind
+        // groups over the old two are let go with it.
+        if kept.len() >= 2 {
+            kept.clear();
         }
+        kept.push((main_texture_view_id, bind_group));
+        // A bind group holds its texture: none is kept for a view that is gone.
+        cache.cached.retain(|entity, _| views.contains(*entity));
+    }
+    let Some((_, bind_group)) = cache.cached.get(&view_entity).and_then(|kept| {
+        kept.iter()
+            .find(|(id, _)| *id == main_texture_view_id)
+    }) else {
+        return;
     };
 
     let Some(out_attachment) = target.out_texture_color_attachment(converted_clear_color) else {
