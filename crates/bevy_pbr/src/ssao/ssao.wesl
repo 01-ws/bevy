@@ -19,6 +19,10 @@ import bevy_render::{
 };
 
 @group(0) @binding(0) var preprocessed_depth: texture_2d<f32>;
+// bevy-render-targets patch: the normals of a multisampled view, of which the first sample is read.
+@if(MULTISAMPLED)
+@group(0) @binding(1) var normals: texture_multisampled_2d<f32>;
+@else
 @group(0) @binding(1) var normals: texture_2d<f32>;
 @group(0) @binding(2) var hilbert_index_lut: texture_2d<u32>;
 @if(USE_R16FLOAT)
@@ -76,8 +80,12 @@ fn calculate_neighboring_depth_differences(pixel_coordinates: vec2<i32>) -> f32 
 }
 
 fn load_normal_view_space(uv_normals: vec2<f32>) -> vec3<f32> {
-    var world_normal = textureSampleLevel(normals, point_clamp_sampler, uv_normals, 0.0).xyz;
-    world_normal = (world_normal * 2.0) - 1.0;
+    // bevy-render-targets patch: multisampled normals are loaded, not sampled.
+    @if(MULTISAMPLED)
+    let encoded_normal = textureLoad(normals, vec2<i32>(uv_normals * vec2<f32>(textureDimensions(normals))), 0i).xyz;
+    @else
+    let encoded_normal = textureSampleLevel(normals, point_clamp_sampler, uv_normals, 0.0).xyz;
+    var world_normal = (encoded_normal * 2.0) - 1.0;
     let view_from_world = mat3x3<f32>(
         view.view_from_world[0].xyz,
         view.view_from_world[1].xyz,
@@ -104,10 +112,23 @@ fn updateSectors(
     samples_per_slice: f32,
     bitmask: u32,
 ) -> u32 {
-    let start_horizon = u32(min_horizon * samples_per_slice);
-    let angle_horizon = u32(ceil((max_horizon - min_horizon) * samples_per_slice));
+    // bevy-render-targets patch (CHALLENGES P14): 32 sectors whatever the
+    // sample count, both ends rounded, so the bitmask is the union of the
+    // bands at a finer grain.
+    let sectors = 32.0;
+    let start_horizon = u32(round(min_horizon * sectors));
+    let end_horizon = min(u32(round(max_horizon * sectors)), 32u);
+    // A band whose rounded end is not past its start marks nothing. That
+    // includes the band of no width at the top of the range, which is what a
+    // flat surface's own samples come to on one side of every slice: with the
+    // start held to the last sector (as it was until 12 December 2026) each
+    // such band marked that sector, a thirty-second of the light off every
+    // open surface.
+    if end_horizon <= start_horizon {
+        return bitmask;
+    }
 
-    return insertBits(bitmask, 0xFFFFFFFFu, start_horizon, angle_horizon);
+    return insertBits(bitmask, 0xFFFFFFFFu, start_horizon, end_horizon - start_horizon);
 }
 
 fn processSample(
@@ -196,7 +217,8 @@ fn ssao(@builtin(global_invocation_id) global_id: vec3<u32>) {
         occluded_sample_count += countOneBits(bitmask);
     }
 
-    visibility = 1.0 - f32(occluded_sample_count) / (slice_count * 2.0 * samples_per_slice_side);
+    // bevy-render-targets patch (CHALLENGES P14): the mask is 32 sectors per slice.
+    visibility = 1.0 - f32(occluded_sample_count) / (slice_count * 32.0);
 
     visibility = clamp(visibility, 0.03, 1.0);
 

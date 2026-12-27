@@ -11,7 +11,7 @@ use bevy_ecs::{
     entity::Entity,
     lifecycle::{Insert, Remove},
     observer::On,
-    query::{Has, With, Without},
+    query::{Has, With},
     resource::Resource,
     system::{Commands, Query, Res, ResMut},
     template::FromTemplate,
@@ -55,6 +55,15 @@ pub struct AtmosphereProbeTextures {
 #[derive(Component)]
 pub struct AtmosphereProbeBindGroups {
     pub environment: BindGroup,
+    /// bevy-render-targets patch: the sky's bind groups are kept. The five
+    /// uniform buffers, the four tables, the sampler and the cubemap this one
+    /// was made from.
+    key: (
+        [Option<BufferId>; 5],
+        [TextureViewId; 4],
+        SamplerId,
+        TextureViewId,
+    ),
 }
 
 #[derive(Resource)]
@@ -101,7 +110,15 @@ pub fn init_atmosphere_probe_layout(mut commands: Commands) {
 }
 
 pub(super) fn prepare_atmosphere_probe_bind_groups(
-    probes: Query<(Entity, &AtmosphereProbeTextures), With<AtmosphereEnvironmentMap>>,
+    probes: Query<
+        (
+            Entity,
+            &AtmosphereProbeTextures,
+            // bevy-render-targets patch: the sky's bind groups are kept
+            Option<&AtmosphereProbeBindGroups>,
+        ),
+        With<AtmosphereEnvironmentMap>,
+    >,
     render_device: Res<RenderDevice>,
     layouts: Res<AtmosphereProbeLayouts>,
     atmosphere_sampler: Res<AtmosphereSampler>,
@@ -113,7 +130,34 @@ pub(super) fn prepare_atmosphere_probe_bind_groups(
     pipeline_cache: Res<PipelineCache>,
     mut commands: Commands,
 ) {
-    for (entity, textures) in &probes {
+    // bevy-render-targets patch: the sky's bind groups are kept. Upstream
+    // makes each probe's again each frame.
+    let kept_from_frame_to_frame = crate::resources::ATMOSPHERE_BIND_GROUPS_ARE_KEPT
+        .load(core::sync::atomic::Ordering::Relaxed);
+    let uniforms = [
+        atmosphere_uniforms.uniforms().buffer().map(Buffer::id),
+        settings_uniforms.uniforms().buffer().map(Buffer::id),
+        atmosphere_transforms.uniforms().buffer().map(Buffer::id),
+        view_uniforms.uniforms.buffer().map(Buffer::id),
+        lights_uniforms.view_gpu_lights.buffer().map(Buffer::id),
+    ];
+
+    for (entity, textures, kept) in &probes {
+        let key = (
+            uniforms,
+            [
+                textures.transmittance_lut.default_view.id(),
+                textures.multiscattering_lut.default_view.id(),
+                textures.sky_view_lut.default_view.id(),
+                textures.aerial_view_lut.default_view.id(),
+            ],
+            (**atmosphere_sampler).id(),
+            textures.environment.id(),
+        );
+        if kept_from_frame_to_frame && kept.is_some_and(|kept| kept.key == key) {
+            continue;
+        }
+
         let environment = render_device.create_bind_group(
             "environment_bind_group",
             &pipeline_cache.get_bind_group_layout(&layouts.environment),
@@ -137,22 +181,54 @@ pub(super) fn prepare_atmosphere_probe_bind_groups(
 
         commands
             .entity(entity)
-            .insert(AtmosphereProbeBindGroups { environment });
+            .insert(AtmosphereProbeBindGroups { environment, key });
     }
 }
 
 pub(super) fn prepare_probe_textures(
     view_textures: Query<&AtmosphereTextures, With<ExtractedAtmosphere>>,
-    probes: Query<(Entity, &AtmosphereEnvironmentMap), Without<AtmosphereProbeTextures>>,
+    probes: Query<(
+        Entity,
+        &AtmosphereEnvironmentMap,
+        Option<&AtmosphereTextures>,
+        Has<ExtractedAtmosphere>,
+        Option<&AtmosphereProbeTextures>,
+    )>,
     gpu_images: Res<RenderAssets<GpuImage>>,
     mut commands: Commands,
 ) {
-    // Get the first view entity's textures to borrow
-    let Some(view_textures) = view_textures.iter().next() else {
-        return;
-    };
-
-    for (probe, render_env_map) in &probes {
+    for (probe, render_env_map, own, is_view, held) in &probes {
+        // bevy-render-targets patch: a probe on a view borrows that view's
+        // own LUTs. Upstream borrows those of the first atmosphere view there
+        // is, once, for good; where that is another camera, and one that is
+        // not drawing (its LUTs are never written), the sky light is black
+        // for as long as the probe lives. A probe that is not on a view
+        // borrows the first view's, as upstream.
+        let view_textures = match (own, is_view) {
+            (Some(own), _) => own,
+            // Its own LUTs are made this frame or the next.
+            (None, true) => continue,
+            (None, false) => match view_textures.iter().next() {
+                Some(first) => first,
+                None => continue,
+            },
+        };
+        // bevy-render-targets patch: the LUTs are borrowed again when the
+        // view's are no longer the ones held. Upstream borrows them once. A
+        // view's LUTs come from the texture cache, which frees a texture
+        // nobody asked for in three frames and hands out a new one the next
+        // time: a window that is not drawn for a few frames (while it opens,
+        // minimised, hidden) gets new LUTs, and a probe still holding the old
+        // ones reads textures nothing writes any more.
+        if held.is_some_and(|held| {
+            held.transmittance_lut.texture.id() == view_textures.transmittance_lut.texture.id()
+                && held.multiscattering_lut.texture.id()
+                    == view_textures.multiscattering_lut.texture.id()
+                && held.sky_view_lut.texture.id() == view_textures.sky_view_lut.texture.id()
+                && held.aerial_view_lut.texture.id() == view_textures.aerial_view_lut.texture.id()
+        }) {
+            continue;
+        }
         let Some(environment) = gpu_images.get(&render_env_map.environment_map) else {
             continue;
         };
@@ -282,13 +358,19 @@ pub fn on_remove_atmosphere_environment_map_light(
 
 pub fn atmosphere_environment(
     view: ViewQuery<(
+        Entity,
         &DynamicUniformIndex<GpuAtmosphere>,
         &DynamicUniformIndex<GpuAtmosphereSettings>,
         &AtmosphereTransformsOffset,
         &ViewUniformOffset,
         &ViewLightsUniformOffset,
     )>,
-    probe_query: Query<(&AtmosphereProbeBindGroups, &AtmosphereEnvironmentMap)>,
+    probe_query: Query<(
+        Entity,
+        &AtmosphereProbeBindGroups,
+        &AtmosphereEnvironmentMap,
+        Has<ExtractedAtmosphere>,
+    )>,
     pipeline_cache: Res<PipelineCache>,
     pipelines: Res<AtmosphereProbePipeline>,
     mut ctx: RenderContext,
@@ -299,6 +381,7 @@ pub fn atmosphere_environment(
     };
 
     let (
+        view_entity,
         atmosphere_uniforms_offset,
         settings_uniforms_offset,
         atmosphere_transforms_offset,
@@ -310,7 +393,13 @@ pub fn atmosphere_environment(
     let diagnostics = diagnostics.as_deref();
     let time_span = diagnostics.time_span(ctx.command_encoder(), "atmosphere_environment");
 
-    for (bind_groups, env_map_light) in probe_query.iter() {
+    for (probe, bind_groups, env_map_light, is_view) in probe_query.iter() {
+        // bevy-render-targets patch: a probe on a view is drawn from that
+        // view, with its LUTs and its uniforms, not once more from every
+        // other atmosphere view with theirs.
+        if is_view && probe != view_entity {
+            continue;
+        }
         let command_encoder = ctx.command_encoder();
         let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
             label: Some("environment_pass"),

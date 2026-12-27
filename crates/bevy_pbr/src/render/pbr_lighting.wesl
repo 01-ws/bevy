@@ -969,7 +969,10 @@ fn ltc_integrate_quad(
     Minv: mat3x3<f32>,
     points: array<vec3<f32>, 4>
 ) -> f32 {
-    let T1 = normalize(V - N * dot(V, N));
+    // (Seen straight down its normal a surface has no such tangent: a zero one, and the
+    // integral below comes to nothing, where normalising it gave no number at all.)
+    let tangent = V - N * dot(V, N);
+    let T1 = tangent * inverseSqrt(max(dot(tangent, tangent), 1e-12));
     let T2 = -cross(N, T1);
 
     let Minv_local = Minv * transpose(mat3x3<f32>(T1, T2, N));
@@ -1006,7 +1009,7 @@ fn ltc_integrate_quad(
     }
 
     for (var i = 0i; i < n_clipped; i++) {
-        clipped[i] = normalize(clipped[i]);
+        clipped[i] = clipped[i] * inverseSqrt(max(dot(clipped[i], clipped[i]), 1e-12));
     }
 
     // Sum edge integrals over clipped polygon
@@ -1015,6 +1018,13 @@ fn ltc_integrate_quad(
         sum += ltc_integrate_edge(clipped[i], clipped[(i + 1) % n_clipped]);
     }
 
+    // The light is one-sided: what it gives is not under nothing (as the reference
+    // implementation has it). For a surface almost in the light's plane, with the light all
+    // round it at its horizon, the sum came out under nothing or not a number, and the
+    // light's colour by its lumens made the pixel black.
+    if !(sum > 0.0) {
+        return 0.0;
+    }
     return sum;
 }
 
@@ -1073,7 +1083,7 @@ fn rect_light(
 
     let LUT_SCALE = 63.0 / 64.0;
     let LUT_BIAS  =  0.5 / 64.0;
-    let uv = vec2<f32>(perceptual_roughness, sqrt(1.0 - NdotV)) * LUT_SCALE + LUT_BIAS;
+    let uv = vec2<f32>(perceptual_roughness, sqrt(max(1.0 - NdotV, 0.0))) * LUT_SCALE + LUT_BIAS;
     let t1 = textureSampleLevel(view_bindings::area_light_luts, view_bindings::area_light_luts_sampler, uv, 0, 0.0);
     let t2 = textureSampleLevel(view_bindings::area_light_luts, view_bindings::area_light_luts_sampler, uv, 1, 0.0);
 
@@ -1104,7 +1114,7 @@ fn rect_light(
     let clearcoat_NdotV = (*input).layers[LAYER_CLEARCOAT].NdotV;
 
     // Sample LUTs for clearcoat layer
-    let cc_uv = vec2<f32>(clearcoat_perceptual_roughness, sqrt(1.0 - clearcoat_NdotV)) * LUT_SCALE + LUT_BIAS;
+    let cc_uv = vec2<f32>(clearcoat_perceptual_roughness, sqrt(max(1.0 - clearcoat_NdotV, 0.0))) * LUT_SCALE + LUT_BIAS;
     let tc1 = textureSampleLevel(view_bindings::area_light_luts, view_bindings::area_light_luts_sampler, cc_uv, 0, 0.0);
     let tc2 = textureSampleLevel(view_bindings::area_light_luts, view_bindings::area_light_luts_sampler, cc_uv, 1, 0.0);
     let Minv_cc = mat3x3<f32>(

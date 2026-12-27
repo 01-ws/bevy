@@ -1676,8 +1676,28 @@ impl MeshCullingData {
         while mesh_culling_data_buffer.len() < instance_data_index + 1 {
             mesh_culling_data_buffer.push(MeshCullingData::default());
         }
-        mesh_culling_data_buffer.set(instance_data_index, *self);
+        // bevy-render-targets patch: a mesh instance that is updated has the
+        // bounding box it had, far more often than not (it moved, or its
+        // material changed), and setting it again had the culling data
+        // buffer uploaded for it every frame anything moved.
+        if mesh_culling_data_set_only_when_changed() {
+            mesh_culling_data_buffer.set_if_bytes_changed(instance_data_index, *self);
+        } else {
+            mesh_culling_data_buffer.set(instance_data_index, *self);
+        }
     }
+}
+
+/// bevy-render-targets patch: whether a mesh instance's culling data is left
+/// alone when it is set to what it already is.
+///
+/// `BRT_MESH_CULLING_DATA=always` in the environment gives upstream's set of
+/// it at every update, to compare in one build.
+fn mesh_culling_data_set_only_when_changed() -> bool {
+    static ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*ALWAYS.get_or_init(|| {
+        std::env::var_os("BRT_MESH_CULLING_DATA").is_some_and(|value| value == "always")
+    })
 }
 
 impl Default for MeshCullingDataBuffer {
@@ -1942,6 +1962,14 @@ type GpuMeshExtractionQuery = (
     Option<Read<RenderLayers>>,
 );
 
+/// bevy-render-targets patch: the fewest meshes [`extract_meshes_for_gpu_building`]
+/// hands to one task of the pool. A mesh that did not change costs some tens of
+/// nanoseconds to pass over; one that did, some hundreds to extract. A task
+/// costs microseconds to hand to another thread, so fewer than this to a task
+/// is slower than no task; and a level of some thousands of meshes is still
+/// spread over every thread.
+const EXTRACT_MESHES_MIN_BATCH: usize = 256;
+
 /// Extracts meshes from the main world to thread-local buffers in the render
 /// world.
 ///
@@ -2073,25 +2101,37 @@ pub fn extract_meshes_for_gpu_building(
 
     // Find all meshes that have changed, and record information needed to
     // construct the `MeshInputUniform` for them.
-    changed_meshes_query.par_iter().for_each_init(
-        || render_mesh_instance_queues.borrow_local_mut(),
-        |queue, query_row| {
-            extract_mesh_for_gpu_building(
-                query_row,
-                &render_visibility_ranges,
-                render_mesh_instances,
-                queue,
-                any_gpu_culling,
-            );
+    //
+    // bevy-render-targets patch: at least `EXTRACT_MESHES_MIN_BATCH` meshes to
+    // a task. Left to itself the query cuts its largest table into as many
+    // pieces as the pool has threads, and gathers the smaller tables into
+    // pieces of that size: for 1,850 meshes on twelve threads, between a dozen
+    // and some forty tasks, to look at change ticks of which, in a frame where
+    // nothing moved, none is new.
+    changed_meshes_query
+        .par_iter()
+        .batching_strategy(
+            bevy_ecs::batching::BatchingStrategy::new().min_batch_size(EXTRACT_MESHES_MIN_BATCH),
+        )
+        .for_each_init(
+            || render_mesh_instance_queues.borrow_local_mut(),
+            |queue, query_row| {
+                extract_mesh_for_gpu_building(
+                    query_row,
+                    &render_visibility_ranges,
+                    render_mesh_instances,
+                    queue,
+                    any_gpu_culling,
+                );
 
-            // If this entity was in the potential reextraction set, set the
-            // appropriate bit.
-            if let Some(bit_index) = potential_reextraction_set.get_index_of(&query_row.0) {
-                potential_reextraction_bitfield[bit_index / 64]
-                    .fetch_or(1 << (bit_index % 64), Ordering::Relaxed);
-            }
-        },
-    );
+                // If this entity was in the potential reextraction set, set the
+                // appropriate bit.
+                if let Some(bit_index) = potential_reextraction_set.get_index_of(&query_row.0) {
+                    potential_reextraction_bitfield[bit_index / 64]
+                        .fetch_or(1 << (bit_index % 64), Ordering::Relaxed);
+                }
+            },
+        );
 
     // Add the entities in the potential reextraction set to the
     // `reextract_entities` list, unless we saw them in the query above.
@@ -2690,8 +2730,17 @@ pub fn collect_meshes_for_gpu_building(
 
                                 current_input_buffer
                                     .set(current_uniform_index, prepared.mesh_input_uniform);
-                                mesh_culling_data_buffer
-                                    .set(current_uniform_index, mesh_culling_builder);
+                                // bevy-render-targets patch: as in
+                                // `MeshCullingData::update`.
+                                if mesh_culling_data_set_only_when_changed() {
+                                    mesh_culling_data_buffer.set_if_bytes_changed(
+                                        current_uniform_index,
+                                        mesh_culling_builder,
+                                    );
+                                } else {
+                                    mesh_culling_data_buffer
+                                        .set(current_uniform_index, mesh_culling_builder);
+                                }
                             }
 
                             for entity in removed.drain(..) {
@@ -3863,6 +3912,7 @@ impl MeshMorphTargetBindGroups {
     }
 }
 
+#[derive(Clone)]
 pub struct MeshBindGroupPair {
     motion_vectors: BindGroup,
     no_motion_vectors: BindGroup,
@@ -3993,6 +4043,153 @@ pub enum MeshMorphBindGroupKey {
     /// by the mesh allocator).
     Storage((MeshSlabId, MeshSlabId)),
 }
+/// A cache that retains entries used in the current or previous frame.
+///
+/// This two-frame retention window accommodates double-buffered GPU resources
+/// such as [`SkinUniforms`] and [`MorphUniforms`], whose current and previous
+/// buffers swap every frame.
+struct TwoFrameCache<K, V> {
+    frame: u64,
+    entries: HashMap<K, (V, u64)>,
+}
+
+impl<K, V> Default for TwoFrameCache<K, V> {
+    fn default() -> Self {
+        Self {
+            frame: 0,
+            entries: HashMap::default(),
+        }
+    }
+}
+
+impl<K: Eq + core::hash::Hash, V: Clone> TwoFrameCache<K, V> {
+    fn begin_frame(&mut self) {
+        self.frame += 1;
+    }
+
+    fn get_or_insert_with(&mut self, key: K, create: impl FnOnce() -> V) -> V {
+        let frame = self.frame;
+        match self.entries.entry(key) {
+            Entry::Occupied(mut entry) => {
+                let (value, last_used_frame) = entry.get_mut();
+                *last_used_frame = frame;
+                value.clone()
+            }
+            Entry::Vacant(entry) => {
+                let value = create();
+                entry.insert((value.clone(), frame));
+                value
+            }
+        }
+    }
+
+    fn get_or_create(&mut self, key: Option<K>, create: impl FnOnce() -> V) -> V {
+        match key {
+            Some(key) => self.get_or_insert_with(key, create),
+            None => create(),
+        }
+    }
+
+    fn evict_unused(&mut self) {
+        let current_frame = self.frame;
+        self.entries
+            .retain(|_, (_, last_used_frame)| current_frame.saturating_sub(*last_used_frame) <= 1);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ModelOnlyBindGroupKey {
+    model: BufferId,
+    metadata: BufferId,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SkinnedBindGroupKey {
+    model: BufferId,
+    metadata: BufferId,
+    skin: BufferId,
+    prev_skin: BufferId,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MorphedStorageBindGroupKey {
+    model: BufferId,
+    metadata: BufferId,
+    targets: BufferId,
+    weights: BufferId,
+    prev_weights: BufferId,
+    morph_descriptors: Option<BufferId>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MorphedSkinnedStorageBindGroupKey {
+    model: BufferId,
+    metadata: BufferId,
+    targets: BufferId,
+    skin: BufferId,
+    prev_skin: BufferId,
+    weights: BufferId,
+    prev_weights: BufferId,
+    morph_descriptors: Option<BufferId>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MorphedUniformBindGroupKey {
+    model: BufferId,
+    metadata: BufferId,
+    targets: TextureViewId,
+    weights: BufferId,
+    prev_weights: BufferId,
+    morph_descriptors: Option<BufferId>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MorphedSkinnedUniformBindGroupKey {
+    model: BufferId,
+    metadata: BufferId,
+    targets: TextureViewId,
+    skin: BufferId,
+    prev_skin: BufferId,
+    weights: BufferId,
+    prev_weights: BufferId,
+    morph_descriptors: Option<BufferId>,
+}
+
+/// Local cache of per-mesh bind groups reused across frames by [`prepare_mesh_bind_groups`].
+#[derive(Default)]
+pub struct MeshBindGroupCache {
+    model_only: TwoFrameCache<ModelOnlyBindGroupKey, BindGroup>,
+    skinned: TwoFrameCache<SkinnedBindGroupKey, MeshBindGroupPair>,
+    morphed_storage: TwoFrameCache<MorphedStorageBindGroupKey, MeshBindGroupPair>,
+    morphed_skinned_storage: TwoFrameCache<MorphedSkinnedStorageBindGroupKey, MeshBindGroupPair>,
+    morphed_uniform: TwoFrameCache<MorphedUniformBindGroupKey, MeshBindGroupPair>,
+    morphed_skinned_uniform: TwoFrameCache<MorphedSkinnedUniformBindGroupKey, MeshBindGroupPair>,
+}
+
+impl MeshBindGroupCache {
+    fn begin_frame(&mut self) {
+        self.model_only.begin_frame();
+        self.skinned.begin_frame();
+        self.morphed_storage.begin_frame();
+        self.morphed_skinned_storage.begin_frame();
+        self.morphed_uniform.begin_frame();
+        self.morphed_skinned_uniform.begin_frame();
+    }
+
+    fn evict_unused(&mut self) {
+        self.model_only.evict_unused();
+        self.skinned.evict_unused();
+        self.morphed_storage.evict_unused();
+        self.morphed_skinned_storage.evict_unused();
+        self.morphed_uniform.evict_unused();
+        self.morphed_skinned_uniform.evict_unused();
+    }
+}
 
 /// Creates the per-mesh bind groups for each type of mesh and each phase.
 pub fn prepare_mesh_bind_groups(
@@ -4014,13 +4211,19 @@ pub fn prepare_mesh_bind_groups(
     render_lightmaps: Res<RenderLightmaps>,
     metadata_fallback_buffer: Res<MeshMetadataFallbackBuffer>,
     mut mesh_bind_groups: Option<ResMut<MeshBindGroups>>,
+    mut bind_group_cache: Local<MeshBindGroupCache>,
 ) {
+    bind_group_cache.begin_frame();
+
     // CPU mesh preprocessing path.
     if let Some(cpu_batched_instance_buffer) = cpu_batched_instance_buffer
-        && let Some(instance_data_binding) = cpu_batched_instance_buffer
-            .into_inner()
-            .instance_data_binding()
+        && let Some(instance_data_binding) = cpu_batched_instance_buffer.instance_data_binding()
     {
+        let model_buffer_id = match &cpu_batched_instance_buffer.0 {
+            GpuArrayBuffer::Storage(buffer) => buffer.buffer().map(Buffer::id),
+            GpuArrayBuffer::Uniform(_) => None,
+        };
+
         // Reuse allocations
         let mut cpu_preprocessing_mesh_bind_groups = match mesh_bind_groups.as_deref_mut() {
             None | Some(MeshBindGroups::GpuPreprocessing(_)) => {
@@ -4039,6 +4242,7 @@ pub fn prepare_mesh_bind_groups(
         prepare_mesh_bind_groups_for_phase(
             &mut cpu_preprocessing_mesh_bind_groups,
             instance_data_binding,
+            model_buffer_id,
             &meshes,
             &mesh_pipeline,
             &render_device,
@@ -4049,16 +4253,14 @@ pub fn prepare_mesh_bind_groups(
             &render_morph_target_allocator,
             &render_lightmaps,
             &metadata_fallback_buffer,
+            &mut bind_group_cache,
         );
 
         commands.insert_resource(MeshBindGroups::CpuPreprocessing(
             cpu_preprocessing_mesh_bind_groups,
         ));
-        return;
-    }
-
-    // GPU mesh preprocessing path.
-    if let Some(gpu_batched_instance_buffers) = gpu_batched_instance_buffers {
+    } else if let Some(gpu_batched_instance_buffers) = gpu_batched_instance_buffers {
+        // GPU mesh preprocessing path.
         // Reuse allocations
         let mut gpu_preprocessing_mesh_bind_groups = match mesh_bind_groups.as_deref_mut() {
             None | Some(MeshBindGroups::CpuPreprocessing(_)) => TypeIdHashMap::default(),
@@ -4071,19 +4273,20 @@ pub fn prepare_mesh_bind_groups(
         for (phase_type_id, batched_phase_instance_buffers) in
             &gpu_batched_instance_buffers.phase_instance_buffers
         {
-            let Some(instance_data_binding) =
-                batched_phase_instance_buffers.instance_data_binding()
-            else {
+            let Some(model_buffer) = batched_phase_instance_buffers.data_buffer.buffer() else {
                 continue;
             };
+            let instance_data_binding = model_buffer.as_entire_binding();
+            let model_buffer_id = Some(model_buffer.id());
             let groups = gpu_preprocessing_mesh_bind_groups
                 .entry(*phase_type_id)
-                .or_insert(MeshPhaseBindGroups::new(&render_device));
+                .or_insert_with(|| MeshPhaseBindGroups::new(&render_device));
             groups.reset();
 
             prepare_mesh_bind_groups_for_phase(
                 groups,
                 instance_data_binding,
+                model_buffer_id,
                 &meshes,
                 &mesh_pipeline,
                 &render_device,
@@ -4094,6 +4297,7 @@ pub fn prepare_mesh_bind_groups(
                 &render_morph_target_allocator,
                 &render_lightmaps,
                 &metadata_fallback_buffer,
+                &mut bind_group_cache,
             );
         }
 
@@ -4101,12 +4305,15 @@ pub fn prepare_mesh_bind_groups(
             gpu_preprocessing_mesh_bind_groups,
         ));
     }
+
+    bind_group_cache.evict_unused();
 }
 
 /// Creates the per-mesh bind groups for each type of mesh, for a single phase.
 fn prepare_mesh_bind_groups_for_phase(
     groups: &mut MeshPhaseBindGroups,
     model: BindingResource,
+    model_buffer_id: Option<BufferId>,
     meshes: &RenderAssets<RenderMesh>,
     mesh_pipeline: &MeshPipeline,
     render_device: &RenderDevice,
@@ -4117,6 +4324,7 @@ fn prepare_mesh_bind_groups_for_phase(
     render_morph_target_allocator: &RenderMorphTargetAllocator,
     render_lightmaps: &RenderLightmaps,
     metadata_fallback_buffer: &MeshMetadataFallbackBuffer,
+    bind_group_cache: &mut MeshBindGroupCache,
 ) {
     let layouts = &mesh_pipeline.mesh_layouts;
 
@@ -4124,33 +4332,51 @@ fn prepare_mesh_bind_groups_for_phase(
         let metadata_buffer = mesh_allocator
             .buffer_for_slab(metadata_slab_id)
             .unwrap_or(&metadata_fallback_buffer.buffer);
+        let metadata_id = metadata_buffer.id();
+
+        let model_only_key = model_buffer_id.map(|model| ModelOnlyBindGroupKey {
+            model,
+            metadata: metadata_id,
+        });
         groups.model_only.insert(
             metadata_slab_id,
-            layouts.model_only(render_device, pipeline_cache, &model, metadata_buffer),
+            bind_group_cache
+                .model_only
+                .get_or_create(model_only_key, || {
+                    layouts.model_only(render_device, pipeline_cache, &model, metadata_buffer)
+                }),
         );
 
         // Create the skinned mesh bind group with the current and previous buffers
         // (the latter being for motion vector computation).
         let (skin, prev_skin) = (&skins_uniform.current_buffer, &skins_uniform.prev_buffer);
+        let skinned_key = model_buffer_id.map(|model| SkinnedBindGroupKey {
+            model,
+            metadata: metadata_id,
+            skin: skin.id(),
+            prev_skin: prev_skin.id(),
+        });
         groups.skinned.insert(
             metadata_slab_id,
-            MeshBindGroupPair {
-                motion_vectors: layouts.skinned_motion(
-                    render_device,
-                    pipeline_cache,
-                    &model,
-                    metadata_buffer,
-                    skin,
-                    prev_skin,
-                ),
-                no_motion_vectors: layouts.skinned(
-                    render_device,
-                    pipeline_cache,
-                    &model,
-                    metadata_buffer,
-                    skin,
-                ),
-            },
+            bind_group_cache
+                .skinned
+                .get_or_create(skinned_key, || MeshBindGroupPair {
+                    motion_vectors: layouts.skinned_motion(
+                        render_device,
+                        pipeline_cache,
+                        &model,
+                        metadata_buffer,
+                        skin,
+                        prev_skin,
+                    ),
+                    no_motion_vectors: layouts.skinned(
+                        render_device,
+                        pipeline_cache,
+                        &model,
+                        metadata_buffer,
+                        skin,
+                    ),
+                }),
         );
 
         // Create the morphed bind groups with storage buffers.
@@ -4174,6 +4400,7 @@ fn prepare_mesh_bind_groups_for_phase(
                 ) => {
                     prepare_mesh_morph_target_bind_groups_for_phase_using_storage(
                         &model,
+                        model_buffer_id,
                         layouts,
                         render_device,
                         pipeline_cache,
@@ -4182,6 +4409,7 @@ fn prepare_mesh_bind_groups_for_phase(
                         mesh_allocator,
                         morph_target_storage_bind_groups,
                         (metadata_slab_id, metadata_buffer),
+                        bind_group_cache,
                     );
                 }
 
@@ -4222,6 +4450,7 @@ fn prepare_mesh_bind_groups_for_phase(
             ) => {
                 prepare_mesh_morph_target_bind_groups_for_phase_using_uniforms(
                     &model,
+                    model_buffer_id,
                     meshes,
                     layouts,
                     render_device,
@@ -4232,6 +4461,7 @@ fn prepare_mesh_bind_groups_for_phase(
                     morph_targets,
                     mesh_allocator,
                     metadata_fallback_buffer,
+                    bind_group_cache,
                 );
             }
 
@@ -4257,6 +4487,7 @@ fn prepare_mesh_bind_groups_for_phase(
 /// buffers.
 fn prepare_mesh_morph_target_bind_groups_for_phase_using_uniforms(
     model: &BindingResource,
+    model_buffer_id: Option<BufferId>,
     meshes: &RenderAssets<RenderMesh>,
     layouts: &MeshLayouts,
     render_device: &RenderDevice,
@@ -4267,6 +4498,7 @@ fn prepare_mesh_morph_target_bind_groups_for_phase_using_uniforms(
     morph_targets: &mut HashMap<AssetId<Mesh>, MeshBindGroupPair>,
     mesh_allocator: &MeshAllocator,
     metadata_fallback_buffer: &MeshMetadataFallbackBuffer,
+    bind_group_cache: &mut MeshBindGroupCache,
 ) {
     let (skin, prev_skin) = (&skins_uniform.current_buffer, &skins_uniform.prev_buffer);
     let weights = weights_uniform
@@ -4278,6 +4510,7 @@ fn prepare_mesh_morph_target_bind_groups_for_phase_using_uniforms(
         .descriptors_buffer
         .as_ref()
         .and_then(|descriptors_buffer| descriptors_buffer.buffer());
+    let morph_descriptors_id = maybe_morph_descriptors.map(Buffer::id);
 
     for (id, gpu_mesh) in meshes.iter() {
         if !gpu_mesh.has_morph_targets() {
@@ -4291,95 +4524,21 @@ fn prepare_mesh_morph_target_bind_groups_for_phase_using_uniforms(
             .map(|slice| slice.buffer)
             .unwrap_or(&metadata_fallback_buffer.buffer);
         let targets = MorphTargetsResource::Texture(&morph_targets_image.texture_view);
+        let targets_id = morph_targets_image.texture_view.id();
         let bind_group_pair = if is_skinned(&gpu_mesh.layout) {
-            MeshBindGroupPair {
-                motion_vectors: layouts.morphed_skinned_motion(
-                    render_device,
-                    pipeline_cache,
-                    model,
-                    metadata_buffer,
-                    skin,
-                    weights,
-                    targets,
-                    prev_skin,
-                    prev_weights,
-                    maybe_morph_descriptors,
-                ),
-                no_motion_vectors: layouts.morphed_skinned(
-                    render_device,
-                    pipeline_cache,
-                    model,
-                    metadata_buffer,
-                    skin,
-                    weights,
-                    targets,
-                    maybe_morph_descriptors,
-                ),
-            }
-        } else {
-            MeshBindGroupPair {
-                motion_vectors: layouts.morphed_motion(
-                    render_device,
-                    pipeline_cache,
-                    model,
-                    metadata_buffer,
-                    weights,
-                    prev_weights,
-                    targets,
-                    maybe_morph_descriptors,
-                ),
-                no_motion_vectors: layouts.morphed(
-                    render_device,
-                    pipeline_cache,
-                    model,
-                    metadata_buffer,
-                    weights,
-                    targets,
-                    maybe_morph_descriptors,
-                ),
-            }
-        };
-        morph_targets.insert(id, bind_group_pair);
-    }
-}
-
-/// Creates per-slab morph target bind groups for a single phase.
-///
-/// This function is only used when the platform supports storage buffers.
-fn prepare_mesh_morph_target_bind_groups_for_phase_using_storage(
-    model: &BindingResource,
-    layouts: &MeshLayouts,
-    render_device: &RenderDevice,
-    pipeline_cache: &PipelineCache,
-    skins_uniform: &SkinUniforms,
-    weights_uniform: &MorphUniforms,
-    mesh_allocator: &MeshAllocator,
-    morph_target_storage_bind_groups: &mut HashMap<
-        (MeshSlabId, MeshSlabId),
-        MeshMorphTargetStorageBindGroups,
-    >,
-    (metadata_slab_id, metadata_buffer): (MeshSlabId, &Buffer),
-) {
-    let (skin, prev_skin) = (&skins_uniform.current_buffer, &skins_uniform.prev_buffer);
-    let weights = weights_uniform
-        .current_buffer
-        .buffer()
-        .expect("Should have a weights buffer by now");
-    let prev_weights = weights_uniform.prev_buffer.buffer().unwrap_or(weights);
-    let maybe_morph_descriptors = weights_uniform
-        .descriptors_buffer
-        .as_ref()
-        .and_then(|descriptors_buffer| descriptors_buffer.buffer());
-
-    for morph_target_slab_id in mesh_allocator.morph_target_slabs() {
-        let Some(buffer) = mesh_allocator.buffer_for_slab(morph_target_slab_id) else {
-            continue;
-        };
-        let targets = MorphTargetsResource::Storage(buffer);
-        morph_target_storage_bind_groups.insert(
-            (metadata_slab_id, morph_target_slab_id),
-            MeshMorphTargetStorageBindGroups {
-                skinned: Some(MeshBindGroupPair {
+            let key = model_buffer_id.map(|model| MorphedSkinnedUniformBindGroupKey {
+                model,
+                metadata: metadata_buffer.id(),
+                targets: targets_id,
+                skin: skin.id(),
+                prev_skin: prev_skin.id(),
+                weights: weights.id(),
+                prev_weights: prev_weights.id(),
+                morph_descriptors: morph_descriptors_id,
+            });
+            bind_group_cache
+                .morphed_skinned_uniform
+                .get_or_create(key, || MeshBindGroupPair {
                     motion_vectors: layouts.morphed_skinned_motion(
                         render_device,
                         pipeline_cache,
@@ -4402,8 +4561,19 @@ fn prepare_mesh_morph_target_bind_groups_for_phase_using_storage(
                         targets,
                         maybe_morph_descriptors,
                     ),
-                }),
-                unskinned: Some(MeshBindGroupPair {
+                })
+        } else {
+            let key = model_buffer_id.map(|model| MorphedUniformBindGroupKey {
+                model,
+                metadata: metadata_buffer.id(),
+                targets: targets_id,
+                weights: weights.id(),
+                prev_weights: prev_weights.id(),
+                morph_descriptors: morph_descriptors_id,
+            });
+            bind_group_cache
+                .morphed_uniform
+                .get_or_create(key, || MeshBindGroupPair {
                     motion_vectors: layouts.morphed_motion(
                         render_device,
                         pipeline_cache,
@@ -4423,7 +4593,124 @@ fn prepare_mesh_morph_target_bind_groups_for_phase_using_storage(
                         targets,
                         maybe_morph_descriptors,
                     ),
-                }),
+                })
+        };
+        morph_targets.insert(id, bind_group_pair);
+    }
+}
+
+/// Creates per-slab morph target bind groups for a single phase.
+///
+/// This function is only used when the platform supports storage buffers.
+fn prepare_mesh_morph_target_bind_groups_for_phase_using_storage(
+    model: &BindingResource,
+    model_buffer_id: Option<BufferId>,
+    layouts: &MeshLayouts,
+    render_device: &RenderDevice,
+    pipeline_cache: &PipelineCache,
+    skins_uniform: &SkinUniforms,
+    weights_uniform: &MorphUniforms,
+    mesh_allocator: &MeshAllocator,
+    morph_target_storage_bind_groups: &mut HashMap<
+        (MeshSlabId, MeshSlabId),
+        MeshMorphTargetStorageBindGroups,
+    >,
+    (metadata_slab_id, metadata_buffer): (MeshSlabId, &Buffer),
+    bind_group_cache: &mut MeshBindGroupCache,
+) {
+    let (skin, prev_skin) = (&skins_uniform.current_buffer, &skins_uniform.prev_buffer);
+    let weights = weights_uniform
+        .current_buffer
+        .buffer()
+        .expect("Should have a weights buffer by now");
+    let prev_weights = weights_uniform.prev_buffer.buffer().unwrap_or(weights);
+    let maybe_morph_descriptors = weights_uniform
+        .descriptors_buffer
+        .as_ref()
+        .and_then(|descriptors_buffer| descriptors_buffer.buffer());
+    let morph_descriptors_id = maybe_morph_descriptors.map(Buffer::id);
+
+    for morph_target_slab_id in mesh_allocator.morph_target_slabs() {
+        let Some(buffer) = mesh_allocator.buffer_for_slab(morph_target_slab_id) else {
+            continue;
+        };
+        let targets = MorphTargetsResource::Storage(buffer);
+        let targets_id = buffer.id();
+
+        let skinned_key = model_buffer_id.map(|model| MorphedSkinnedStorageBindGroupKey {
+            model,
+            metadata: metadata_buffer.id(),
+            targets: targets_id,
+            skin: skin.id(),
+            prev_skin: prev_skin.id(),
+            weights: weights.id(),
+            prev_weights: prev_weights.id(),
+            morph_descriptors: morph_descriptors_id,
+        });
+        let skinned = bind_group_cache
+            .morphed_skinned_storage
+            .get_or_create(skinned_key, || MeshBindGroupPair {
+                motion_vectors: layouts.morphed_skinned_motion(
+                    render_device,
+                    pipeline_cache,
+                    model,
+                    metadata_buffer,
+                    skin,
+                    weights,
+                    targets,
+                    prev_skin,
+                    prev_weights,
+                    maybe_morph_descriptors,
+                ),
+                no_motion_vectors: layouts.morphed_skinned(
+                    render_device,
+                    pipeline_cache,
+                    model,
+                    metadata_buffer,
+                    skin,
+                    weights,
+                    targets,
+                    maybe_morph_descriptors,
+                ),
+            });
+
+        let unskinned_key = model_buffer_id.map(|model| MorphedStorageBindGroupKey {
+            model,
+            metadata: metadata_buffer.id(),
+            targets: targets_id,
+            weights: weights.id(),
+            prev_weights: prev_weights.id(),
+            morph_descriptors: morph_descriptors_id,
+        });
+        let unskinned = bind_group_cache
+            .morphed_storage
+            .get_or_create(unskinned_key, || MeshBindGroupPair {
+                motion_vectors: layouts.morphed_motion(
+                    render_device,
+                    pipeline_cache,
+                    model,
+                    metadata_buffer,
+                    weights,
+                    prev_weights,
+                    targets,
+                    maybe_morph_descriptors,
+                ),
+                no_motion_vectors: layouts.morphed(
+                    render_device,
+                    pipeline_cache,
+                    model,
+                    metadata_buffer,
+                    weights,
+                    targets,
+                    maybe_morph_descriptors,
+                ),
+            });
+
+        morph_target_storage_bind_groups.insert(
+            (metadata_slab_id, morph_target_slab_id),
+            MeshMorphTargetStorageBindGroups {
+                skinned: Some(skinned),
+                unskinned: Some(unskinned),
             },
         );
     }
@@ -4876,6 +5163,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
 mod tests {
     use core::sync::atomic::{AtomicU64, Ordering};
 
+    use super::TwoFrameCache;
     use super::{AtomicU64ZeroBitIter, MeshPipelineKey};
 
     #[test]
@@ -4968,5 +5256,106 @@ mod tests {
             // Check for equality.
             assert_eq!(test_zero_positions, reference_zero_positions);
         }
+    }
+
+    #[test]
+    fn two_frame_cache_reuses_same_key_across_frames() {
+        let mut cache: TwoFrameCache<u32, u32> = TwoFrameCache::default();
+        let mut creations = 0;
+
+        for _ in 0..4 {
+            cache.begin_frame();
+            let value = cache.get_or_insert_with(1, || {
+                creations += 1;
+                42
+            });
+            assert_eq!(value, 42);
+            cache.evict_unused();
+        }
+
+        assert_eq!(creations, 1);
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn two_frame_cache_retains_double_buffered_ping_pong_keys() {
+        let mut cache: TwoFrameCache<(u32, u32), u32> = TwoFrameCache::default();
+        let mut creations = 0;
+
+        // Simulate double-buffered resources swapping (A, B) <-> (B, A) every frame.
+        for frame in 0..6 {
+            cache.begin_frame();
+            let key = if frame % 2 == 0 { (1, 2) } else { (2, 1) };
+            let value = cache.get_or_insert_with(key, || {
+                creations += 1;
+                creations
+            });
+            assert_eq!(value, if frame % 2 == 0 { 1 } else { 2 });
+            cache.evict_unused();
+        }
+
+        assert_eq!(creations, 2);
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn two_frame_cache_evicts_unused_entries_after_two_frames() {
+        let mut cache: TwoFrameCache<(u32, u32), u32> = TwoFrameCache::default();
+        let mut creations = 0;
+
+        // Frame 1: (1, 2)
+        cache.begin_frame();
+        cache.get_or_insert_with((1, 2), || {
+            creations += 1;
+            creations
+        });
+        cache.evict_unused();
+        assert_eq!(cache.len(), 1);
+
+        // Frame 2: (2, 1)
+        cache.begin_frame();
+        cache.get_or_insert_with((2, 1), || {
+            creations += 1;
+            creations
+        });
+        cache.evict_unused();
+        assert_eq!(cache.len(), 2);
+
+        // Frame 3: buffer 1 resized -> (3, 2); (1, 2) was last used on frame 1 so it is evicted.
+        cache.begin_frame();
+        cache.get_or_insert_with((3, 2), || {
+            creations += 1;
+            creations
+        });
+        cache.evict_unused();
+        assert_eq!(cache.len(), 2);
+
+        // Frame 4: (2, 3); (2, 1) was last used on frame 2 so it is evicted.
+        cache.begin_frame();
+        cache.get_or_insert_with((2, 3), || {
+            creations += 1;
+            creations
+        });
+        cache.evict_unused();
+        assert_eq!(cache.len(), 2);
+
+        // Frame 5: (3, 2) hits cache.
+        cache.begin_frame();
+        let reused = cache.get_or_insert_with((3, 2), || {
+            creations += 1;
+            creations
+        });
+        assert_eq!(reused, 3);
+        assert_eq!(creations, 4);
+        cache.evict_unused();
+
+        // Two empty frames evict all remaining entries.
+        cache.begin_frame();
+        cache.evict_unused();
+        assert_eq!(cache.len(), 1);
+
+        cache.begin_frame();
+        cache.evict_unused();
+        assert_eq!(cache.len(), 0);
     }
 }

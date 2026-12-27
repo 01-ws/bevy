@@ -39,6 +39,8 @@
 mod environment;
 mod node;
 pub mod resources;
+// bevy-render-targets patch: the sky's fixed tables are kept.
+pub use node::FIXED_SKY_TABLES_ARE_KEPT;
 
 use bevy_app::{App, Plugin};
 use bevy_asset::{embedded_asset, AssetId};

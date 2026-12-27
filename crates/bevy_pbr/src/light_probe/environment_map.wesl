@@ -81,7 +81,12 @@ fn compute_cubemap_sample_dir(
     } else {
         // We treat the reflection as infinitely far away in the non-parallax
         // case, so the ray origin is irrelevant.
-        sample_dir = (light_from_world * vec4(world_ray_direction, 0.0)).xyz;
+        // bevy-render-targets patch: the ray keeps its world direction. The probe's box
+        // only says where the probe applies. Through the box's inverse
+        // transform, a box that is not a cube bent every ray toward its thin
+        // axis (a 160 x 72 x 3.8 m box: about 40 to 1), and its rotation
+        // turned the cubemap away from the world axes it was taken along.
+        sample_dir = world_ray_direction;
     }
 
     // Rotating the world space ray direction by the environment map light view rotation,

@@ -48,6 +48,7 @@
 //! [Hillis-Steele scan]: https://en.wikipedia.org/wiki/Prefix_sum#Algorithm_1:_Shorter_span,_more_parallel
 
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use bevy_app::{App, Plugin};
@@ -59,10 +60,10 @@ use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
     component::Component,
     entity::Entity,
-    query::With,
+    query::{QueryState, With},
     resource::Resource,
     schedule::IntoScheduleConfigs as _,
-    system::{Commands, Query, Res, ResMut},
+    system::{Commands, Local, Query, Res, ResMut},
     world::{FromWorld, World},
 };
 use bevy_light::{
@@ -82,7 +83,8 @@ use bevy_render::{
         binding_types,
         encase::internal::{CreateFrom as _, Reader},
         BindGroup, BindGroupEntry, BindGroupLayoutEntries, Buffer, BufferBindingType,
-        BufferDescriptor, BufferInitDescriptor, BufferUsages, ColorTargetState, ColorWrites,
+        BufferDescriptor, BufferId, BufferInitDescriptor, BufferUsages, ColorTargetState,
+        ColorWrites,
         CommandEncoder, ComputePassDescriptor, ComputePipeline, Extent3d, IndexFormat, LoadOp,
         MapMode, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor,
         RenderPipeline, ShaderStages, ShaderType, SpecializedComputePipeline,
@@ -117,6 +119,21 @@ use crate::{
 const ALLOCATION_WORKGROUP_SIZE: u32 = 256;
 /// The workgroup size of the `cluster_z_slice.wesl` shader.
 const Z_SLICING_WORKGROUP_SIZE: u32 = 64;
+
+/// bevy-render-targets patch: a view's clustering buffers and bind groups are
+/// kept from frame to frame. Upstream makes five buffers anew for every view
+/// every frame (two of them filled with zeroes from the processor, 65,536
+/// indices and a row for every cluster) and four bind groups over them.
+/// `false` makes them each frame as upstream does, for one run measured both
+/// ways.
+pub static VIEW_CLUSTER_BUFFERS_ARE_KEPT: AtomicBool = AtomicBool::new(true);
+
+/// bevy-render-targets patch: a view with nothing to cluster (no point, spot
+/// or rectangle light, no reflection probe, no irradiance volume, no clustered
+/// decal) records no clustering pass and reads nothing back. Upstream records
+/// its five passes and a readback whatever the count. `false` records them, for
+/// one run measured both ways.
+pub static EMPTY_CLUSTERING_IS_SKIPPED: AtomicBool = AtomicBool::new(true);
 
 /// A plugin that enables GPU clustering of lights and other objects.
 pub struct GpuClusteringPlugin;
@@ -204,6 +221,9 @@ pub struct ViewClusteringBindGroups {
     clustering_bind_group_allocate_pass: BindGroup,
     /// The bind group for the populate rasterization pass.
     clustering_bind_group_populate_pass: BindGroup,
+    /// bevy-render-targets patch: the ten buffers the four bind groups were
+    /// made over. While these are the view's buffers the bind groups stand.
+    made_over: [BufferId; 10],
 }
 
 /// The GPU representation of a single Z-slice of a clusterable object.
@@ -298,6 +318,24 @@ pub struct ViewGpuClusteringBuffers {
     ///
     /// Since this buffer is small, [`StorageBuffer`] is fine to use.
     cluster_metadata_buffer: StorageBuffer<ClusterMetadata>,
+    /// bevy-render-targets patch: how many clusters the scratchpad was sized
+    /// for, so that kept buffers are known to fit the view's grid.
+    cluster_count: usize,
+    /// bevy-render-targets patch: which device the buffers were made for
+    /// (`mythics_patches::devices_made` when they were). The render world
+    /// outlives a device Bevy recovers from, and these with it.
+    of_device: u64,
+    /// bevy-render-targets patch: whether the metadata on the card is what the
+    /// processor last set. A clustering run changes it on the card (the count
+    /// of Z slices, the size of the index list, the farthest depth), so it is
+    /// written again before every run; with nothing to cluster it is not read
+    /// and not written.
+    metadata_is_on_the_card: bool,
+    /// bevy-render-targets patch: whether a clustering run has counted into the
+    /// view's kept offsets-and-counts buffer since it was last all zeroes. The
+    /// meshes' shader reads that buffer in every frame, so a frame with nothing
+    /// to cluster clears it once after the last frame that had something.
+    counts_were_written: AtomicBool,
 }
 
 impl ViewGpuClusteringBuffers {
@@ -314,7 +352,21 @@ impl ViewGpuClusteringBuffers {
             scratchpad_offsets_and_counts_buffer: UninitBufferVec::new(
                 BufferUsages::STORAGE | BufferUsages::COPY_DST,
             ),
+            cluster_count: 0,
+            of_device: mythics_patches::devices_made(),
+            metadata_is_on_the_card: false,
+            counts_were_written: AtomicBool::new(false),
         }
+    }
+
+    /// bevy-render-targets patch: the number of objects the view is to cluster
+    /// this frame, as the processor set it in the metadata.
+    fn clusterable_object_count(&self) -> u32 {
+        let metadata = self.cluster_metadata_buffer.get();
+        metadata.clustered_light_count
+            + metadata.reflection_probe_count
+            + metadata.irradiance_volume_count
+            + metadata.decal_count
     }
 }
 
@@ -342,6 +394,11 @@ struct ViewClusteringReadbackData {
     /// can grow based on the results of GPU readback.
     max_index_list_capacity: usize,
     /// Buffers corresponding to GPU readback operations in progress.
+    ///
+    /// bevy-render-targets patch: no longer filled (see
+    /// `get_or_create_staging_buffer`); the field is left so that the struct is
+    /// as upstream has it.
+    #[allow(dead_code)]
     metadata_staging_pending_buffers: Vec<Buffer>,
     /// Buffers corresponding to GPU readback operations that are finished.
     ///
@@ -388,8 +445,11 @@ impl ViewClusteringReadbackData {
                 mapped_at_creation: false,
             })
         });
-        self.metadata_staging_pending_buffers
-            .push(staging_buffer.clone());
+        // bevy-render-targets patch: upstream pushed a clone of the buffer onto
+        // `metadata_staging_pending_buffers` here, a list nothing reads or
+        // empties: one entry for every view every frame for as long as the view
+        // lives. The buffer is held by the map's callback until it is put back
+        // on the free list, which is all the keeping it needs.
         staging_buffer
     }
 
@@ -813,6 +873,9 @@ fn cluster_on_gpu(
         Option<&ViewLightsUniformOffset>,
         Option<&ViewUniformOffset>,
         Option<&ExtractedClusterConfig>,
+        // bevy-render-targets patch: the offsets-and-counts buffer is cleared
+        // here, not made anew from zeroes.
+        Option<&ViewClusterBindings>,
     )>,
     pipeline_cache: Res<PipelineCache>,
     clustering_mesh_buffers: Res<GpuClusteringMeshBuffers>,
@@ -829,11 +892,45 @@ fn cluster_on_gpu(
         Some(view_lights_uniform_offset),
         Some(view_uniform_offset),
         Some(extracted_cluster_config),
+        Some(view_cluster_bindings),
     ) = view_query.into_inner()
     else {
         trace!("Failed to match view query; not clustering");
         return;
     };
+
+    // bevy-render-targets patch: the buffer every cluster's counts are in. The
+    // count pass adds to it and the meshes' shader reads it.
+    let cluster_offsets_and_counts_buffer = match view_cluster_bindings.buffers {
+        ViewClusterBuffers::Storage {
+            ref cluster_offsets_and_counts,
+            ..
+        } => cluster_offsets_and_counts.buffer(),
+        ViewClusterBuffers::Uniform { .. } => None,
+    };
+    let buffers_are_kept = VIEW_CLUSTER_BUFFERS_ARE_KEPT.load(Ordering::Relaxed);
+
+    // bevy-render-targets patch: with nothing to cluster no pass is recorded,
+    // and so no encoder is made for this system: every cluster's counts are
+    // zero already, or are cleared here once. Upstream ran five passes that
+    // dispatched and drew nothing, a copy and a readback. What the readback
+    // would have brought is set by `prepare_clusters_for_gpu_clustering`.
+    if EMPTY_CLUSTERING_IS_SKIPPED.load(Ordering::Relaxed)
+        && view_gpu_clustering_buffers.clusterable_object_count() == 0
+    {
+        if view_gpu_clustering_buffers
+            .counts_were_written
+            .swap(false, Ordering::Relaxed)
+            && let Some(cluster_offsets_and_counts_buffer) = cluster_offsets_and_counts_buffer
+        {
+            render_context.command_encoder().clear_buffer(
+                cluster_offsets_and_counts_buffer,
+                0,
+                None,
+            );
+        }
+        return;
+    }
 
     let Some(view_clustering_readback_data) = render_view_clustering_readback_data
         .views
@@ -883,6 +980,19 @@ fn cluster_on_gpu(
 
     let command_encoder = render_context.command_encoder();
     command_encoder.push_debug_group("clustering");
+
+    // bevy-render-targets patch: the count pass adds to the counts, so they
+    // start from zero. Upstream had them zero by making the buffer anew each
+    // frame; a kept buffer is cleared on the card.
+    let counts_were_written = view_gpu_clustering_buffers
+        .counts_were_written
+        .swap(true, Ordering::Relaxed);
+    if buffers_are_kept
+        && counts_were_written
+        && let Some(cluster_offsets_and_counts_buffer) = cluster_offsets_and_counts_buffer
+    {
+        command_encoder.clear_buffer(cluster_offsets_and_counts_buffer, 0, None);
+    }
 
     // Pass 1: Z slicing.
     run_clustering_z_slicing_pass(
@@ -1158,10 +1268,11 @@ fn cluster_on_gpu(
 
             {
                 // Use `encase` to populate a `ClusterMetadata`.
-                let buffer_view = captured_staging_buffer
-                    .slice(..)
-                    .get_mapped_range()
-                    .unwrap();
+                // bevy-render-targets patch: a device that was lost answers the map as done
+                // and then has no range to give; there is nothing to read back from it.
+                let Ok(buffer_view) = captured_staging_buffer.slice(..).get_mapped_range() else {
+                    return;
+                };
                 let Ok(mut buffer_reader) =
                     Reader::new::<ClusterMetadata>(buffer_view[..].to_vec(), 0)
                 else {
@@ -1189,7 +1300,13 @@ fn cluster_on_gpu(
 fn prepare_clustering_bind_groups(
     mut commands: Commands,
     views_query: Query<
-        (Entity, &ViewGpuClusteringBuffers, &ViewClusterBindings),
+        (
+            Entity,
+            &ViewGpuClusteringBuffers,
+            &ViewClusterBindings,
+            // bevy-render-targets patch: what the view was given before.
+            Option<&ViewClusteringBindGroups>,
+        ),
         With<ExtractedView>,
     >,
     render_device: Res<RenderDevice>,
@@ -1222,8 +1339,32 @@ fn prepare_clustering_bind_groups(
         return;
     };
 
+    // bevy-render-targets patch: the buffers every view's bind groups are made
+    // over, beside the decals' above. Each has a binding above, so each has a
+    // buffer.
+    let (
+        Some(gpu_clustered_lights_buffer),
+        Some(light_probes_buffer_itself),
+        Some(lights_buffer),
+        Some(view_buffer),
+    ) = (
+        global_clusterable_object_meta
+            .gpu_clustered_lights
+            .data
+            .buffer(),
+        light_probes_buffer.buffer(),
+        light_meta.view_gpu_lights.buffer(),
+        view_uniforms.uniforms.buffer(),
+    )
+    else {
+        return;
+    };
+    let buffers_are_kept = VIEW_CLUSTER_BUFFERS_ARE_KEPT.load(Ordering::Relaxed);
+
     // Create separate bind groups for each view.
-    for (view_entity, view_gpu_clustering_buffers, view_cluster_bindings) in &views_query {
+    for (view_entity, view_gpu_clustering_buffers, view_cluster_bindings, kept_bind_groups) in
+        &views_query
+    {
         let ViewClusterBuffers::Storage {
             clusterable_object_index_lists: ref maybe_clusterable_object_index_lists,
             cluster_offsets_and_counts: ref maybe_cluster_offsets_and_counts,
@@ -1250,6 +1391,27 @@ fn prepare_clustering_bind_groups(
         else {
             continue;
         };
+
+        // bevy-render-targets patch: the bind groups made over these same ten
+        // buffers stand. Upstream made the four again for every view every
+        // frame.
+        let made_over = [
+            z_slices_buffer.id(),
+            cluster_metadata_buffer.id(),
+            scratchpad_offsets_and_counts_buffer.id(),
+            clusterable_object_index_lists.id(),
+            cluster_offsets_and_counts.id(),
+            gpu_clustered_lights_buffer.id(),
+            light_probes_buffer_itself.id(),
+            decals_buffer.id(),
+            lights_buffer.id(),
+            view_buffer.id(),
+        ];
+        if buffers_are_kept
+            && kept_bind_groups.is_some_and(|kept_bind_groups| kept_bind_groups.made_over == made_over)
+        {
+            continue;
+        }
 
         let clustering_bind_group_entries_z_slicing_pass = [
             // @group(0) @binding(0) var<storage, read_write>
@@ -1421,6 +1583,7 @@ fn prepare_clustering_bind_groups(
                 clustering_bind_group_count_pass,
                 clustering_bind_group_allocate_pass,
                 clustering_bind_group_populate_pass,
+                made_over,
             });
     }
 }
@@ -1534,9 +1697,19 @@ fn upload_view_gpu_clustering_buffers(
             .z_slices_buffer
             .write_buffer(&render_device);
 
-        view_gpu_clustering_buffers
-            .cluster_metadata_buffer
-            .write_buffer(&render_device, &render_queue);
+        // bevy-render-targets patch: with nothing to cluster the metadata is
+        // not read (`cluster_on_gpu` records nothing), so it is written once,
+        // for the buffer to be there, and not every frame.
+        let nothing_to_cluster = EMPTY_CLUSTERING_IS_SKIPPED.load(Ordering::Relaxed)
+            && view_gpu_clustering_buffers.clusterable_object_count() == 0;
+        if !(nothing_to_cluster && view_gpu_clustering_buffers.metadata_is_on_the_card) {
+            view_gpu_clustering_buffers
+                .cluster_metadata_buffer
+                .write_buffer(&render_device, &render_queue);
+            // A run changes it on the card, so only a write no run follows
+            // leaves it as it was set.
+            view_gpu_clustering_buffers.metadata_is_on_the_card = nothing_to_cluster;
+        }
 
         // Make sure the scratchpad buffer is nonempty, and upload it.
         if view_gpu_clustering_buffers
@@ -1560,8 +1733,21 @@ pub fn extract_clusters_for_gpu_clustering(
     mut commands: Commands,
     mut main_world: ResMut<MainWorld>,
     render_view_clustering_index_list_sizes: Res<RenderViewClusteringReadbackData>,
+    // bevy-render-targets patch: the query over the main world is kept from one
+    // frame to the next. `World::query` built a new one every frame, matching
+    // every archetype of the main world again.
+    mut views: Local<
+        Option<
+            QueryState<(
+                Entity,
+                RenderEntity,
+                &'static mut Clusters,
+                &'static Camera,
+            )>,
+        >,
+    >,
 ) {
-    let mut views = main_world.query::<(Entity, RenderEntity, &mut Clusters, &Camera)>();
+    let views = views.get_or_insert_with(|| main_world.query());
 
     for (main_view_entity, render_view_entity, mut clusters, camera) in
         views.iter_mut(&mut main_world)
@@ -1603,12 +1789,15 @@ pub fn extract_clusters_for_gpu_clustering(
 /// views.
 pub(crate) fn prepare_clusters_for_gpu_clustering(
     mut commands: Commands,
-    views_query: Query<(
+    mut views_query: Query<(
         Entity,
         &MainEntity,
         &ExtractedClusterConfig,
         Option<&RenderViewLightProbes<EnvironmentMapLight>>,
         Option<&RenderViewLightProbes<IrradianceVolume>>,
+        // bevy-render-targets patch: what the view was given the frame before.
+        Option<&ViewClusterBindings>,
+        Option<&mut ViewGpuClusteringBuffers>,
     )>,
     render_clustered_decals: Res<RenderClusteredDecals>,
     render_device: Res<RenderDevice>,
@@ -1634,21 +1823,18 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
         extracted_cluster_config,
         maybe_environment_maps,
         maybe_irradiance_volumes,
-    ) in &views_query
+        kept_view_clusters_bindings,
+        kept_view_gpu_clustering_buffers,
+    ) in &mut views_query
     {
-        // Allocate the cluster array.
-        let mut view_clusters_bindings =
-            ViewClusterBindings::new(BufferBindingType::Storage { read_only: false });
-        view_clusters_bindings.clear();
         let cluster_count = extracted_cluster_config.dimensions.x as usize
             * extracted_cluster_config.dimensions.y as usize
             * extracted_cluster_config.dimensions.z as usize;
-        view_clusters_bindings.reserve_clusters(cluster_count);
 
         all_view_main_entities.insert(*view_main_entity);
 
         // Create the readback data.
-        let Ok(view_clustering_buffer_size_data) = render_view_clustering_index_list_sizes
+        let Ok(mut view_clustering_buffer_size_data) = render_view_clustering_index_list_sizes
             .views
             .entry(*view_main_entity)
             .or_insert_with(|| {
@@ -1661,8 +1847,6 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
             warn!("Failed to acquire lock for view clustering buffer size data; skipping buffer creation for view: {}", view_entity.to_bits());
             continue;
         };
-
-        let mut view_gpu_clustering_buffers = ViewGpuClusteringBuffers::new();
 
         // Count the number of each type of clusterable object that we have.
         let clustered_light_count = gpu_clustered_lights_storage.data.len() as u32;
@@ -1678,9 +1862,7 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
         let decal_count = render_clustered_decals.clusterable_decal_count() as u32;
 
         // Initialize the metadata.
-        *view_gpu_clustering_buffers
-            .cluster_metadata_buffer
-            .get_mut() = ClusterMetadata {
+        let cluster_metadata = ClusterMetadata {
             indirect_draw_params: ClusterRasterIndirectDrawParams {
                 index_count: 6,
                 // This will be filled in by the GPU.
@@ -1697,6 +1879,66 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
             z_slice_list_capacity: view_clustering_buffer_size_data.z_slice_list_capacity as u32,
             farthest_z: 0,
         };
+
+        // bevy-render-targets patch: with nothing to cluster nothing is read
+        // back (`cluster_on_gpu` records nothing), so the main world is told
+        // here what the card would have answered: an index list of no length,
+        // and the farthest depth as the card leaves it when no object is
+        // sliced (the zero the processor set, decoded).
+        if EMPTY_CLUSTERING_IS_SKIPPED.load(Ordering::Relaxed)
+            && clustered_light_count
+                + reflection_probe_count
+                + irradiance_volume_count
+                + decal_count
+                == 0
+        {
+            view_clustering_buffer_size_data.last_frame_statistics =
+                Some(ViewClusteringLastFrameStatistics {
+                    index_list_size: 0,
+                    farthest_z: f32::from_bits(sortable_u32_to_f32_bits(0)),
+                });
+        }
+
+        // bevy-render-targets patch: the view's buffers of the frame before are
+        // kept while they are the size this frame asks for: only the metadata
+        // is set again. Upstream made five buffers anew for every view every
+        // frame, the index list and the offsets and counts each sent whole,
+        // as zeroes, from the processor.
+        if VIEW_CLUSTER_BUFFERS_ARE_KEPT.load(Ordering::Relaxed)
+            && let Some(kept_view_clusters_bindings) = kept_view_clusters_bindings
+            && let Some(mut kept_view_gpu_clustering_buffers) = kept_view_gpu_clustering_buffers
+            && kept_view_clusters_bindings.holds_for_gpu_clustering(
+                cluster_count,
+                view_clustering_buffer_size_data.max_index_list_capacity,
+            )
+            && kept_view_gpu_clustering_buffers.of_device == mythics_patches::devices_made()
+            && kept_view_gpu_clustering_buffers.cluster_count == cluster_count
+            && kept_view_gpu_clustering_buffers.z_slices_buffer.len()
+                == view_clustering_buffer_size_data.z_slice_list_capacity
+        {
+            if bytemuck::bytes_of(kept_view_gpu_clustering_buffers.cluster_metadata_buffer.get())
+                != bytemuck::bytes_of(&cluster_metadata)
+            {
+                *kept_view_gpu_clustering_buffers
+                    .cluster_metadata_buffer
+                    .get_mut() = cluster_metadata;
+                // The card's copy is no longer what the processor holds.
+                kept_view_gpu_clustering_buffers.metadata_is_on_the_card = false;
+            }
+            continue;
+        }
+
+        // Allocate the cluster array.
+        let mut view_clusters_bindings =
+            ViewClusterBindings::new(BufferBindingType::Storage { read_only: false });
+        view_clusters_bindings.clear();
+        view_clusters_bindings.reserve_clusters(cluster_count);
+
+        let mut view_gpu_clustering_buffers = ViewGpuClusteringBuffers::new();
+        view_gpu_clustering_buffers.cluster_count = cluster_count;
+        *view_gpu_clustering_buffers
+            .cluster_metadata_buffer
+            .get_mut() = cluster_metadata;
 
         // Allocate Z slices.
         if view_gpu_clustering_buffers.z_slices_buffer.len()

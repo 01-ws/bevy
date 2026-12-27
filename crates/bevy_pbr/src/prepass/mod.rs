@@ -241,11 +241,35 @@ pub fn update_mesh_previous_global_transforms(
         let new_previous_transform = PreviousGlobalTransform(transform.affine());
         commands.entity(entity).try_insert(new_previous_transform);
     }
-    meshes.par_iter_mut().for_each(|(transform, mut previous)| {
-        if transform.is_changed_after(previous.last_changed()) {
-            *previous = PreviousGlobalTransform(transform.affine());
+    // bevy-render-targets patch: a world of fewer than `SERIAL_BELOW` meshes is gone over on
+    // this thread. Cut as Bevy cuts a parallel pass (the largest table's rows over the
+    // threads of the pool), some thousands of meshes in many tables were fifty to a hundred
+    // tasks of a few dozen rows, and handing them out cost many times the two comparisons a
+    // mesh that did not move takes. A larger world is cut into tasks of at least
+    // `PARALLEL_ROWS` meshes.
+    const SERIAL_BELOW: usize = 8192;
+    const PARALLEL_ROWS: usize = 2048;
+    if meshes
+        .iter()
+        .size_hint()
+        .1
+        .is_some_and(|rows| rows < SERIAL_BELOW)
+    {
+        for (transform, mut previous) in &mut meshes {
+            if transform.is_changed_after(previous.last_changed()) {
+                *previous = PreviousGlobalTransform(transform.affine());
+            }
         }
-    });
+        return;
+    }
+    meshes
+        .par_iter_mut()
+        .batching_strategy(bevy_ecs::batching::BatchingStrategy::new().min_batch_size(PARALLEL_ROWS))
+        .for_each(|(transform, mut previous)| {
+            if transform.is_changed_after(previous.last_changed()) {
+                *previous = PreviousGlobalTransform(transform.affine());
+            }
+        });
 }
 
 #[derive(Resource, Clone)]
@@ -853,6 +877,12 @@ pub fn init_prepass_view_bind_group(
     });
 }
 
+/// bevy-render-targets patch: the prepass's view bind groups are kept.
+/// `false` makes them each frame as upstream does, for one run measured both
+/// ways.
+pub static PREPASS_VIEW_BIND_GROUPS_ARE_KEPT: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
 pub fn prepare_prepass_view_bind_group(
     render_device: Res<RenderDevice>,
     pipeline_cache: Res<PipelineCache>,
@@ -862,12 +892,32 @@ pub fn prepare_prepass_view_bind_group(
     previous_view_uniforms: Res<PreviousViewUniforms>,
     visibility_ranges: Res<RenderVisibilityRanges>,
     mut prepass_view_bind_group: ResMut<PrepassViewBindGroup>,
+    // bevy-render-targets patch: the prepass's view bind groups are kept. The
+    // four buffers the two were made from: upstream makes both again each
+    // frame from the same four.
+    mut made_from: bevy_ecs::system::Local<
+        Option<[Option<bevy_render::render_resource::BufferId>; 4]>,
+    >,
 ) {
+    use bevy_render::render_resource::Buffer;
+    let buffers = [
+        view_uniforms.uniforms.buffer().map(Buffer::id),
+        globals_buffer.buffer.buffer().map(Buffer::id),
+        visibility_ranges.buffer().buffer().map(Buffer::id),
+        previous_view_uniforms.uniforms.buffer().map(Buffer::id),
+    ];
+    if PREPASS_VIEW_BIND_GROUPS_ARE_KEPT.load(core::sync::atomic::Ordering::Relaxed)
+        && *made_from == Some(buffers)
+    {
+        return;
+    }
+
     if let (Some(view_binding), Some(globals_binding), Some(visibility_ranges_buffer)) = (
         view_uniforms.uniforms.binding(),
         globals_buffer.buffer.binding(),
         visibility_ranges.buffer().buffer(),
     ) {
+        *made_from = Some(buffers);
         prepass_view_bind_group.no_motion_vectors = Some(render_device.create_bind_group(
             "prepass_view_no_motion_vectors_bind_group",
             &pipeline_cache.get_bind_group_layout(&prepass_pipeline.view_layout_no_motion_vectors),
@@ -1129,6 +1179,12 @@ pub(crate) fn specialize_prepass_material_meshes(
                     continue;
                 }
                 let Some(mesh) = render_meshes.get(mesh_instance.mesh_asset_id()) else {
+                    // bevy-render-targets patch: retry specialization once the mesh is ready
+                    // (bevyengine/bevy#25815, merged after 0.20.1). Skipped without a retry, an
+                    // entity whose mesh was held back (RenderAssetBytesPerFrame) was never drawn.
+                    view_pending_prepass_mesh_material_queues
+                        .current_frame
+                        .insert((*render_entity, *visible_entity));
                     continue;
                 };
 
@@ -1413,11 +1469,23 @@ pub fn queue_prepass_material_meshes(
                 continue;
             };
 
-            let deferred = match material.properties.render_method {
+            let material_deferred = match material.properties.render_method {
                 OpaqueRendererMethod::Forward => false,
                 OpaqueRendererMethod::Deferred => true,
                 OpaqueRendererMethod::Auto => unreachable!(),
             };
+            // Deferred only when this view draws a deferred prepass, as
+            // `specialize_prepass_material_meshes` decides (`DeferredPrepass` on the
+            // view and the material not forward). A deferred material seen by a view
+            // with only a depth or normal prepass (Solari makes every material
+            // deferred; a second camera can have a plain prepass) goes into that
+            // view's forward prepass phase instead of unwrapping a phase it lacks.
+            let deferred = material_deferred
+                && match material.properties.render_phase_type {
+                    RenderPhaseType::Opaque => opaque_deferred_phase.is_some(),
+                    RenderPhaseType::AlphaMask => alpha_mask_deferred_phase.is_some(),
+                    _ => false,
+                };
 
             match material.properties.render_phase_type {
                 RenderPhaseType::Opaque => {

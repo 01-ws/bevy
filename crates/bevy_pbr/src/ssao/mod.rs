@@ -23,7 +23,8 @@ use bevy_render::{
     globals::{GlobalsBuffer, GlobalsUniform},
     render_resource::{
         binding_types::{
-            sampler, texture_2d, texture_depth_2d, texture_storage_2d, uniform_buffer,
+            sampler, texture_2d, texture_2d_multisampled, texture_depth_2d,
+            texture_depth_2d_multisampled, texture_storage_2d, uniform_buffer,
         },
         *,
     },
@@ -37,7 +38,7 @@ use bevy_render::{
 use bevy_shader::{load_shader_library, Shader, ShaderDefVal};
 use bevy_utils::prelude::default;
 use core::mem;
-use tracing::{error, warn};
+use tracing::warn;
 
 /// Plugin for screen space ambient occlusion.
 pub struct ScreenSpaceAmbientOcclusionPlugin;
@@ -187,12 +188,20 @@ fn ssao(
         &SsaoPipelineId,
         &SsaoBindGroups,
         &ViewUniformOffset,
+        &Msaa,
     )>,
     pipelines: Res<SsaoPipelines>,
     pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
+    world_id: bevy_ecs::world::WorldId,
 ) {
-    let (camera, pipeline_id, bind_groups, view_uniform_offset) = view.into_inner();
+    // bevy-render-targets patch: the occlusion slot filled by another technique
+    if slot_is_filled(world_id, view.entity()) {
+        return;
+    }
+    let (camera, pipeline_id, bind_groups, view_uniform_offset, msaa) = view.into_inner();
+    // bevy-render-targets patch: a multisampled view's depth is read by a pipeline of its own.
+    let (_, preprocess_depth_pipeline) = pipelines.preprocess_depth(&pipeline_cache, *msaa != Msaa::Off);
 
     let (
         Some(camera_size),
@@ -201,7 +210,7 @@ fn ssao(
         Some(ssao_pipeline),
     ) = (
         camera.physical_viewport_size,
-        pipeline_cache.get_compute_pipeline(pipelines.preprocess_depth_pipeline),
+        pipeline_cache.get_compute_pipeline(preprocess_depth_pipeline),
         pipeline_cache.get_compute_pipeline(pipelines.spatial_denoise_pipeline),
         pipeline_cache.get_compute_pipeline(pipeline_id.0),
     )
@@ -290,6 +299,57 @@ struct SsaoPipelines {
 
     shader: Handle<Shader>,
     depth_format: TextureFormat,
+
+    // bevy-render-targets patch: what reads the prepass of a multisampled view. The depth is
+    // read by a pipeline and a layout of its own, made when the first such view is met; the
+    // normals by a layout of their own, which the pipeline's key chooses.
+    preprocess_depth_shader: Handle<Shader>,
+    preprocess_depth_multisampled: std::sync::OnceLock<(BindGroupLayoutDescriptor, CachedComputePipelineId)>,
+    ssao_bind_group_layout_multisampled: BindGroupLayoutDescriptor,
+}
+
+impl SsaoPipelines {
+    /// bevy-render-targets patch: the layout and the pipeline that make the depths' levels from
+    /// a view's depth, multisampled or not.
+    fn preprocess_depth(
+        &self,
+        pipeline_cache: &PipelineCache,
+        multisampled: bool,
+    ) -> (&BindGroupLayoutDescriptor, CachedComputePipelineId) {
+        if !multisampled {
+            return (&self.preprocess_depth_bind_group_layout, self.preprocess_depth_pipeline);
+        }
+        let (layout, pipeline) = self.preprocess_depth_multisampled.get_or_init(|| {
+            let depth_format = self.depth_format;
+            let layout = BindGroupLayoutDescriptor::new(
+                "ssao_preprocess_depth_bind_group_layout_multisampled",
+                &BindGroupLayoutEntries::sequential(
+                    ShaderStages::COMPUTE,
+                    (
+                        texture_depth_2d_multisampled(),
+                        texture_storage_2d(depth_format, StorageTextureAccess::WriteOnly),
+                        texture_storage_2d(depth_format, StorageTextureAccess::WriteOnly),
+                        texture_storage_2d(depth_format, StorageTextureAccess::WriteOnly),
+                        texture_storage_2d(depth_format, StorageTextureAccess::WriteOnly),
+                        texture_storage_2d(depth_format, StorageTextureAccess::WriteOnly),
+                    ),
+                ),
+            );
+            let mut shader_defs = vec!["MULTISAMPLED".into()];
+            if depth_format == TextureFormat::R16Float {
+                shader_defs.push("USE_R16FLOAT".into());
+            }
+            let pipeline = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+                label: Some("ssao_preprocess_depth_pipeline_multisampled".into()),
+                layout: vec![layout.clone(), self.common_bind_group_layout.clone()],
+                shader: self.preprocess_depth_shader.clone(),
+                shader_defs,
+                ..default()
+            });
+            (layout, pipeline)
+        });
+        (layout, *pipeline)
+    }
 }
 
 impl FromWorld for SsaoPipelines {
@@ -404,11 +464,30 @@ impl FromWorld for SsaoPipelines {
             ),
         );
 
+        // bevy-render-targets patch: the same with the normals of a multisampled view.
+        let ssao_bind_group_layout_multisampled = BindGroupLayoutDescriptor::new(
+            "ssao_ssao_bind_group_layout_multisampled",
+            &BindGroupLayoutEntries::sequential(
+                ShaderStages::COMPUTE,
+                (
+                    texture_2d(TextureSampleType::Float { filterable: true }),
+                    texture_2d_multisampled(TextureSampleType::Float { filterable: false }),
+                    texture_2d(TextureSampleType::Uint),
+                    texture_storage_2d(depth_format, StorageTextureAccess::WriteOnly),
+                    texture_storage_2d(TextureFormat::R32Uint, StorageTextureAccess::WriteOnly),
+                    uniform_buffer::<GlobalsUniform>(false),
+                    uniform_buffer::<SsaoSettingsUniform>(false),
+                ),
+            ),
+        );
+
         let mut shader_defs = Vec::new();
         if depth_format == TextureFormat::R16Float {
             shader_defs.push("USE_R16FLOAT".into());
         }
 
+        let preprocess_depth_shader: Handle<Shader> =
+            load_embedded_asset!(world, "preprocess_depth.wesl");
         let preprocess_depth_pipeline =
             pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
                 label: Some("ssao_preprocess_depth_pipeline".into()),
@@ -416,7 +495,7 @@ impl FromWorld for SsaoPipelines {
                     preprocess_depth_bind_group_layout.clone(),
                     common_bind_group_layout.clone(),
                 ],
-                shader: load_embedded_asset!(world, "preprocess_depth.wesl"),
+                shader: preprocess_depth_shader.clone(),
                 shader_defs: shader_defs.clone(),
                 ..default()
             });
@@ -448,6 +527,10 @@ impl FromWorld for SsaoPipelines {
 
             shader: load_embedded_asset!(world, "ssao.wesl"),
             depth_format,
+
+            preprocess_depth_shader,
+            preprocess_depth_multisampled: default(),
+            ssao_bind_group_layout_multisampled,
         }
     }
 }
@@ -456,6 +539,8 @@ impl FromWorld for SsaoPipelines {
 struct SsaoPipelineKey {
     quality_level: ScreenSpaceAmbientOcclusionQualityLevel,
     temporal_jitter: bool,
+    // bevy-render-targets patch: the view's normals are multisampled.
+    multisampled: bool,
 }
 
 impl SpecializedComputePipeline for SsaoPipelines {
@@ -480,10 +565,19 @@ impl SpecializedComputePipeline for SsaoPipelines {
             shader_defs.push("USE_R16FLOAT".into());
         }
 
+        // bevy-render-targets patch: the normals of a multisampled view.
+        if key.multisampled {
+            shader_defs.push("MULTISAMPLED".into());
+        }
+
         ComputePipelineDescriptor {
             label: Some("ssao_ssao_pipeline".into()),
             layout: vec![
-                self.ssao_bind_group_layout.clone(),
+                if key.multisampled {
+                    self.ssao_bind_group_layout_multisampled.clone()
+                } else {
+                    self.ssao_bind_group_layout.clone()
+                },
                 self.common_bind_group_layout.clone(),
             ],
             shader: self.shader.clone(),
@@ -497,19 +591,15 @@ fn extract_ssao_settings(
     mut commands: Commands,
     cameras: Extract<
         Query<
-            (RenderEntity, &Camera, &ScreenSpaceAmbientOcclusion, &Msaa),
+            (RenderEntity, &Camera, &ScreenSpaceAmbientOcclusion),
             (With<Camera3d>, With<DepthPrepass>, With<NormalPrepass>),
         >,
     >,
 ) {
-    for (entity, camera, ssao_settings, msaa) in &cameras {
-        if *msaa != Msaa::Off {
-            error!(
-                "SSAO is being used which requires Msaa::Off, but Msaa is currently set to Msaa::{:?}",
-                *msaa
-            );
-            continue;
-        }
+    // bevy-render-targets patch: a multisampled camera is not refused. The occlusion is
+    // worked out once a pixel, from the first sample of the depth and the normals, and the
+    // lighting reads it once a pixel as it does without multisampling.
+    for (entity, camera, ssao_settings) in &cameras {
         let mut entity_commands = commands
             .get_entity(entity)
             .expect("SSAO entity wasn't synced.");
@@ -528,6 +618,37 @@ pub struct ScreenSpaceAmbientOcclusionResources {
     pub screen_space_ambient_occlusion_texture: CachedTexture, // Spatially denoised texture
     depth_differences_texture: CachedTexture,
     settings_buffer: Buffer,
+    /// bevy-render-targets patch: the occlusion slot filled by another
+    /// technique. Made for a view whose slot is: the textures are stand-ins
+    /// of sixteen texels, and the one that is public is whatever the other
+    /// technique has put there since.
+    slot_only: bool,
+}
+
+/// bevy-render-targets patch: the occlusion slot filled by another technique.
+///
+/// The lighting of a view with [`ScreenSpaceAmbientOcclusion`] reads its
+/// occlusion from
+/// [`ScreenSpaceAmbientOcclusionResources::screen_space_ambient_occlusion_texture`].
+/// Where another technique writes a texture of its own and puts it there
+/// (`mythics_patches::fill_occlusion_slot` says so for a view), this module
+/// went on making, for each such view each frame, four textures the size of
+/// the viewport (one of them with five mips), a settings buffer, a pipeline
+/// id, five views and four bind groups, none of which anything used; and the
+/// other technique had to take the pipeline id off again each frame, in an
+/// exclusive system, to keep the pass from running. For a view whose slot is
+/// filled none of that is made. `false` here makes all of it as before, for
+/// one run measured both ways (the pass itself then runs as well, unless the
+/// pipeline id is taken off as before).
+pub static SSAO_HONOURS_FILLED_SLOTS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
+fn slot_is_filled(world: bevy_ecs::world::WorldId, view: Entity) -> bool {
+    SSAO_HONOURS_FILLED_SLOTS.load(core::sync::atomic::Ordering::Relaxed)
+        && mythics_patches::occlusion_slot_is_filled(
+            mythics_patches::world_number(&world),
+            view.to_bits(),
+        )
 }
 
 fn prepare_ssao_textures(
@@ -535,13 +656,37 @@ fn prepare_ssao_textures(
     mut texture_cache: ResMut<TextureCache>,
     render_device: Res<RenderDevice>,
     pipelines: Res<SsaoPipelines>,
-    views: Query<(Entity, &ExtractedCamera, &ScreenSpaceAmbientOcclusion)>,
+    views: Query<(
+        Entity,
+        &ExtractedCamera,
+        &ScreenSpaceAmbientOcclusion,
+        // bevy-render-targets patch: the occlusion slot filled by another technique
+        Option<&ScreenSpaceAmbientOcclusionResources>,
+    )>,
+    world_id: bevy_ecs::world::WorldId,
 ) {
-    for (entity, camera, ssao_settings) in &views {
+    for (entity, camera, ssao_settings, held) in &views {
         let Some(physical_viewport_size) = camera.physical_viewport_size else {
             continue;
         };
-        let size = physical_viewport_size.to_extents();
+        // bevy-render-targets patch: the occlusion slot filled by another
+        // technique. The component is made once, of stand-ins, and left as
+        // the other technique keeps it; made again whole the frame the slot
+        // is given back.
+        let slot_only = slot_is_filled(world_id, entity);
+        if slot_only && held.is_some_and(|held| held.slot_only) {
+            continue;
+        }
+        let size = if slot_only {
+            // The smallest that has the five mips the first of them is asked for.
+            Extent3d {
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+            }
+        } else {
+            physical_viewport_size.to_extents()
+        };
 
         let preprocessed_depth_texture = texture_cache.get(
             &render_device,
@@ -621,6 +766,7 @@ fn prepare_ssao_textures(
                 screen_space_ambient_occlusion_texture: ssao_texture,
                 depth_differences_texture,
                 settings_buffer,
+                slot_only,
             });
     }
 }
@@ -634,15 +780,35 @@ fn prepare_ssao_pipelines(
     pipeline_cache: Res<PipelineCache>,
     mut pipelines: ResMut<SpecializedComputePipelines<SsaoPipelines>>,
     pipeline: Res<SsaoPipelines>,
-    views: Query<(Entity, &ScreenSpaceAmbientOcclusion, Has<TemporalJitter>)>,
+    views: Query<(
+        Entity,
+        &ScreenSpaceAmbientOcclusion,
+        Has<TemporalJitter>,
+        Option<&Msaa>,
+        // bevy-render-targets patch: the occlusion slot filled by another technique
+        Has<SsaoPipelineId>,
+    )>,
+    world_id: bevy_ecs::world::WorldId,
 ) {
-    for (entity, ssao_settings, temporal_jitter) in &views {
+    for (entity, ssao_settings, temporal_jitter, msaa, has_pipeline_id) in &views {
+        // bevy-render-targets patch: the occlusion slot filled by another
+        // technique. No pipeline for a pass that does not run, and what was
+        // made before the slot was filled is taken off once.
+        if slot_is_filled(world_id, entity) {
+            if has_pipeline_id {
+                commands
+                    .entity(entity)
+                    .remove::<(SsaoPipelineId, SsaoBindGroups)>();
+            }
+            continue;
+        }
         let pipeline_id = pipelines.specialize(
             &pipeline_cache,
             &pipeline,
             SsaoPipelineKey {
                 quality_level: ssao_settings.quality_level,
                 temporal_jitter,
+                multisampled: msaa.is_some_and(|msaa| *msaa != Msaa::Off),
             },
         );
 
@@ -673,7 +839,9 @@ fn prepare_ssao_bind_groups(
         Entity,
         &ScreenSpaceAmbientOcclusionResources,
         &ViewPrepassTextures,
+        Option<&Msaa>,
     )>,
+    world_id: bevy_ecs::world::WorldId,
 ) {
     let (Some(view_uniforms), Some(globals_uniforms)) = (
         view_uniforms.uniforms.binding(),
@@ -682,9 +850,21 @@ fn prepare_ssao_bind_groups(
         return;
     };
 
-    for (entity, ssao_resources, prepass_textures) in &views {
+    for (entity, ssao_resources, prepass_textures, msaa) in &views {
+        // bevy-render-targets patch: the occlusion slot filled by another technique
+        if slot_is_filled(world_id, entity) {
+            continue;
+        }
         let Some(depth_view) = prepass_textures.depth_only_view() else {
             continue;
+        };
+        // bevy-render-targets patch: the layouts that take a multisampled view's prepass.
+        let multisampled = msaa.is_some_and(|msaa| *msaa != Msaa::Off);
+        let (preprocess_depth_layout, _) = pipelines.preprocess_depth(&pipeline_cache, multisampled);
+        let ssao_layout = if multisampled {
+            &pipelines.ssao_bind_group_layout_multisampled
+        } else {
+            &pipelines.ssao_bind_group_layout
         };
         let common_bind_group = render_device.create_bind_group(
             "ssao_common_bind_group",
@@ -712,7 +892,7 @@ fn prepare_ssao_bind_groups(
 
         let preprocess_depth_bind_group = render_device.create_bind_group(
             "ssao_preprocess_depth_bind_group",
-            &pipeline_cache.get_bind_group_layout(&pipelines.preprocess_depth_bind_group_layout),
+            &pipeline_cache.get_bind_group_layout(preprocess_depth_layout),
             &BindGroupEntries::sequential((
                 depth_view,
                 &create_depth_view(0),
@@ -725,7 +905,7 @@ fn prepare_ssao_bind_groups(
 
         let ssao_bind_group = render_device.create_bind_group(
             "ssao_ssao_bind_group",
-            &pipeline_cache.get_bind_group_layout(&pipelines.ssao_bind_group_layout),
+            &pipeline_cache.get_bind_group_layout(ssao_layout),
             &BindGroupEntries::sequential((
                 &ssao_resources.preprocessed_depth_texture.default_view,
                 prepass_textures.normal_view().unwrap(),

@@ -1048,6 +1048,128 @@ pub enum LightEntity {
     },
 }
 
+/// bevy-render-targets patch: how many layers the shadow textures have, held
+/// from frame to frame.
+///
+/// Upstream gives each texture exactly the layers of the lights in view this
+/// frame: the sun's cascades and one for each spot light with a shadow map in
+/// the one, a cubemap for each such point light in the other. The texture
+/// cache keeps a texture of each size for three frames, and a freed one stays
+/// until the frames that drew into it are done. So while the camera moves
+/// past lamps and their number in view changes from frame to frame, a whole
+/// array of shadow maps of each recent size is held at once: six of them,
+/// 1.1 GB at 2048, flying down Atompunk Factory's street, on a 4 GB card that
+/// then ran out of memory.
+///
+/// The count is held instead: it rises at once to what is needed (the array
+/// of layers by [`Self::STEP`] at a time, so lamps that come into view one
+/// after another are one new texture, not one each), and comes down only to
+/// the most that was needed over [`HeldCount::WINDOW`] frames. A layer that
+/// no light has is not drawn or read.
+#[derive(Default)]
+pub struct HeldShadowLayers {
+    /// The directional lights' cascades and the spot lights' shadow maps.
+    layers: HeldCount,
+    /// The point lights' cubemaps.
+    cubes: HeldCount,
+}
+
+impl HeldShadowLayers {
+    const STEP: usize = 4;
+}
+
+#[derive(Default)]
+struct HeldCount {
+    held: usize,
+    /// The most needed since the window began.
+    peak: usize,
+    frames: u32,
+}
+
+impl HeldCount {
+    const WINDOW: u32 = 300;
+
+    /// The count to make the texture with, for `needed` this frame.
+    fn layers(&mut self, needed: usize, step: usize, most: usize) -> usize {
+        let rounded = |count: usize| count.next_multiple_of(step).min(most).max(count);
+        if needed > self.held {
+            self.held = rounded(needed);
+            self.peak = needed;
+            self.frames = 0;
+            return self.held;
+        }
+        self.peak = self.peak.max(needed);
+        self.frames += 1;
+        if self.frames >= Self::WINDOW {
+            self.held = rounded(self.peak);
+            self.peak = needed;
+            self.frames = 0;
+        }
+        self.held
+    }
+}
+
+#[cfg(test)]
+mod held_shadow_layers {
+    use super::HeldCount;
+
+    #[test]
+    fn a_count_that_wavers_keeps_one_size() {
+        let mut held = HeldCount::default();
+        // Lamps come into view one by one: one new size, not one each.
+        assert_eq!(held.layers(3, 4, 256), 4);
+        assert_eq!(held.layers(4, 4, 256), 4);
+        assert_eq!(held.layers(5, 4, 256), 8);
+        // Wavering below what is held changes nothing.
+        for needed in [7, 5, 8, 6, 3, 8] {
+            assert_eq!(held.layers(needed, 4, 256), 8);
+        }
+        // Down only to the most needed over a window.
+        let mut last = 8;
+        for _ in 0..2 * HeldCount::WINDOW {
+            last = held.layers(3, 4, 256);
+        }
+        assert_eq!(last, 4);
+        // Never past the limit, never under what is needed.
+        assert_eq!(held.layers(255, 4, 256), 256);
+        assert_eq!(HeldCount::default().layers(7, 4, 6), 7);
+    }
+}
+
+/// bevy-render-targets patch: the shadow maps' array views are kept.
+///
+/// The view of all the point lights' cubemaps and the view of all the
+/// cascades and spot lights' maps, which every view's bind group binds
+/// (`mesh_view_bindings.rs`). Upstream makes both again each frame from the
+/// same two textures, so no view's bind group is ever made from the same
+/// resources twice. Each is held with the texture it is a view of.
+#[derive(Default)]
+pub struct KeptShadowArrayViews {
+    point: Option<(bevy_render::render_resource::TextureId, TextureView)>,
+    directional: Option<(bevy_render::render_resource::TextureId, TextureView)>,
+}
+
+/// bevy-render-targets patch: the shadow maps' array views are kept. `false`
+/// makes them each frame as upstream does, for one run measured both ways.
+pub static SHADOW_ARRAY_VIEWS_ARE_KEPT: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
+fn kept_shadow_array_view(
+    kept: &mut Option<(bevy_render::render_resource::TextureId, TextureView)>,
+    texture: bevy_render::render_resource::TextureId,
+    make: impl FnOnce() -> TextureView,
+) -> TextureView {
+    if SHADOW_ARRAY_VIEWS_ARE_KEPT.load(core::sync::atomic::Ordering::Relaxed)
+        && let Some((held, view)) = kept.as_ref()
+        && *held == texture
+    {
+        return view.clone();
+    }
+    let view = make();
+    *kept = Some((texture, view.clone()));
+    view
+}
+
 pub fn prepare_lights(
     mut commands: Commands,
     mut texture_cache: ResMut<TextureCache>,
@@ -1075,11 +1197,17 @@ pub fn prepare_lights(
         mut max_rect_lights_warning_emitted,
         mut max_cascades_per_light_warning_emitted,
         mut live_shadow_mapping_lights,
+        mut held_shadow_layers,
+        mut kept_shadow_array_views,
     ): (
         Local<bool>,
         Local<bool>,
         Local<bool>,
         Local<HashSet<RetainedViewEntity>>,
+        // bevy-render-targets patch: shadow textures that do not follow the lights in view
+        Local<HeldShadowLayers>,
+        // bevy-render-targets patch: the shadow maps' array views are kept
+        Local<KeptShadowArrayViews>,
     ),
     (
         mut point_lights,
@@ -1487,7 +1615,13 @@ pub fn prepare_lights(
             size: Extent3d {
                 width: point_light_shadow_map.size as u32,
                 height: point_light_shadow_map.size as u32,
-                depth_or_array_layers: point_light_shadow_maps_count.max(1) as u32 * 6,
+                // bevy-render-targets patch: shadow textures that do not follow the lights in view
+                depth_or_array_layers: held_shadow_layers.cubes.layers(
+                    point_light_shadow_maps_count.max(1),
+                    1,
+                    max_texture_cubes.max(1),
+                ) as u32
+                    * 6,
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -1499,7 +1633,8 @@ pub fn prepare_lights(
         },
     );
 
-    let point_light_depth_texture_view =
+    // bevy-render-targets patch: the shadow maps' array views are kept
+    let make_point_light_depth_texture_view = || {
         point_light_depth_texture
             .texture
             .create_view(&TextureViewDescriptor {
@@ -1527,7 +1662,13 @@ pub fn prepare_lights(
                 mip_level_count: None,
                 base_array_layer: 0,
                 array_layer_count: None,
-            });
+            })
+    };
+    let point_light_depth_texture_view = kept_shadow_array_view(
+        &mut kept_shadow_array_views.point,
+        point_light_depth_texture.texture.id(),
+        make_point_light_depth_texture_view,
+    );
 
     let directional_light_depth_texture = texture_cache.get(
         &render_device,
@@ -1537,9 +1678,12 @@ pub fn prepare_lights(
                     .min(render_device.limits().max_texture_dimension_2d),
                 height: (directional_light_shadow_map.size as u32)
                     .min(render_device.limits().max_texture_dimension_2d),
-                depth_or_array_layers: (num_directional_cascades_enabled
-                    + spot_light_shadow_maps_count)
-                    .max(1) as u32,
+                // bevy-render-targets patch: shadow textures that do not follow the lights in view
+                depth_or_array_layers: held_shadow_layers.layers.layers(
+                    (num_directional_cascades_enabled + spot_light_shadow_maps_count).max(1),
+                    HeldShadowLayers::STEP,
+                    max_texture_array_layers.max(1),
+                ) as u32,
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -1551,7 +1695,8 @@ pub fn prepare_lights(
         },
     );
 
-    let directional_light_depth_texture_view =
+    // bevy-render-targets patch: the shadow maps' array views are kept
+    let make_directional_light_depth_texture_view = || {
         directional_light_depth_texture
             .texture
             .create_view(&TextureViewDescriptor {
@@ -1571,7 +1716,13 @@ pub fn prepare_lights(
                 mip_level_count: None,
                 base_array_layer: 0,
                 array_layer_count: None,
-            });
+            })
+    };
+    let directional_light_depth_texture_view = kept_shadow_array_view(
+        &mut kept_shadow_array_views.directional,
+        directional_light_depth_texture.texture.id(),
+        make_directional_light_depth_texture_view,
+    );
 
     let mut live_views = EntityHashSet::with_capacity(views_count);
 
@@ -2564,6 +2715,12 @@ pub(crate) fn specialize_shadows(
                     continue;
                 }
                 let Some(mesh) = render_meshes.get(mesh_instance.mesh_asset_id()) else {
+                    // bevy-render-targets patch: retry specialization once the mesh is ready
+                    // (bevyengine/bevy#25815, merged after 0.20.1). Skipped without a retry, an
+                    // entity whose mesh was held back (RenderAssetBytesPerFrame) was never drawn.
+                    view_pending_shadow_queues
+                        .current_frame
+                        .insert((*render_entity, *visible_entity));
                     continue;
                 };
 
@@ -2940,6 +3097,11 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
     );
 }
 
+/// bevy-render-targets patch: no encoder for a view that draws no shadow map.
+/// `false` gives upstream's behaviour back, for one run measured both ways.
+pub static PER_VIEW_SHADOW_PASS_SKIPS_EMPTY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
 /// Renders the shadow maps that are associated with a specific view.
 ///
 /// At present, these consist of the directional light shadows.
@@ -2964,6 +3126,26 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
 ) {
     let view_lights = view.into_inner();
 
+    // bevy-render-targets patch: no encoder for a view that draws no shadow map.
+    // `time_span` takes `ctx.command_encoder()` as its argument, which makes
+    // this system's encoder whether or not a recorder exists and whether or
+    // not a light view follows: an empty command buffer finished and
+    // submitted each frame by both instances of this system on a view with no
+    // sun, and by the late one on every view whose cascades have no
+    // occlusion culling. The late pass draws only views with occlusion
+    // culling (`view_shadow_pass`), so a view without it is passed over
+    // before its indirect parameters are built a second time for nothing.
+    let skips_empty = PER_VIEW_SHADOW_PASS_SKIPS_EMPTY.load(core::sync::atomic::Ordering::Relaxed);
+    if skips_empty
+        && !view_lights.lights.iter().any(|view_light_entity| {
+            view_light_query
+                .get(*view_light_entity)
+                .is_ok_and(|(_, _, occlusion_culling, ..)| !IS_LATE || occlusion_culling)
+        })
+    {
+        return;
+    }
+
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     let time_span = diagnostics.time_span(ctx.command_encoder(), "per_view_shadow_pass");
@@ -2980,6 +3162,11 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
         else {
             continue;
         };
+
+        // bevy-render-targets patch: no encoder for a view that draws no shadow map
+        if skips_empty && IS_LATE && !occlusion_culling {
+            continue;
+        }
 
         // Make sure to build indirect parameters here, as the normal
         // `*_prepass_build_indirect_parameters` functions only run for root
@@ -3144,17 +3331,44 @@ fn get_shadow_map_visible_entities<'w, 's: 'w>(
 /// uses.
 pub fn extract_shadow_lod_origin(
     global_transform_query: Extract<Query<&GlobalTransform>>,
-    mut camera_query: Extract<Query<(Entity, &RenderTarget), With<Camera>>>,
-    mut shadow_lod_origin_query: Extract<Query<Entity, With<ShadowLodOrigin>>>,
-    mut lights_query: Extract<Query<Entity, Or<(With<PointLight>, With<SpotLight>)>>>,
+    camera_query: Extract<Query<(Entity, &RenderTarget), With<Camera>>>,
+    shadow_lod_origin_query: Extract<Query<Entity, With<ShadowLodOrigin>>>,
+    lights_query: Extract<Query<Entity, Or<(With<PointLight>, With<SpotLight>)>>>,
     mut render_shadow_lod_origin: ResMut<RenderShadowLodOrigin>,
 ) {
-    match bevy_light::get_shadow_lod_origin(
-        camera_query.transmute_lens_filtered(),
-        shadow_lod_origin_query.transmute_lens_filtered(),
-        lights_query.transmute_lens_filtered(),
-    )
-    .and_then(|shadow_lod_origin_entity| global_transform_query.get(shadow_lod_origin_entity).ok())
+    // bevy-render-targets patch: `bevy_light::get_shadow_lod_origin` written
+    // out over the queries themselves. It takes three `QueryLens`, and a lens
+    // is a new query state (its tables matched and its lists allocated) each
+    // time one is made: three of them every frame, to find the same entity.
+    // The choice is the function's: the lowest entity with `ShadowLodOrigin`;
+    // failing one, the lowest camera that draws to a window; failing one, the
+    // lowest camera, with the function's warning if there are lights.
+    let shadow_lod_origin_entity = shadow_lod_origin_query
+        .iter()
+        .min()
+        .or_else(|| {
+            camera_query
+                .iter()
+                .filter_map(|(main_entity, render_target)| match *render_target {
+                    RenderTarget::Window(_) => Some(main_entity),
+                    _ => None,
+                })
+                .min()
+        })
+        .or_else(|| {
+            let lowest_camera = camera_query.iter().map(|(main_entity, _)| main_entity).min();
+            if lowest_camera.is_some() && !lights_query.is_empty() {
+                warn_once!(
+                    "Point lights and/or spot lights are present, but no entity has \
+                     `ShadowLodOrigin`, and no camera that renders to the window has been found. \
+                     Consider using the `ShadowLodOrigin` component to set a LOD origin."
+                );
+            }
+            lowest_camera
+        });
+
+    match shadow_lod_origin_entity
+        .and_then(|shadow_lod_origin_entity| global_transform_query.get(shadow_lod_origin_entity).ok())
     {
         Some(global_transform) => {
             render_shadow_lod_origin.0 = global_transform.translation();

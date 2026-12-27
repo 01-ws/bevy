@@ -14,7 +14,7 @@
 //
 // at your option.
 
-import package::render::mesh_view_bindings::depth_prepass_texture;
+import package::render::mesh_view_bindings::{depth_prepass_texture, view};
 import package::render::view_transformations::{
     direction_world_to_clip,
     ndc_to_uv,
@@ -62,18 +62,28 @@ fn depth_sample_bilinear_clamped(uv: vec2<f32>, tex_size: vec2<f32>) -> f32 {
     return mix(d0, d1, frac.y);
 }
 
+// bevy-render-targets patch: `uv` is over the view, which draws into the top-left corner
+// of its textures when it renders below their size (`MainPassResolutionOverride`,
+// under an upscaler). Read the depth there, and never past that corner. When
+// the view fills its textures this is the texture's own UV.
+fn depth_uv(uv: vec2<f32>) -> vec2<f32> {
+    let area = view.viewport.zw;
+    let texel = clamp(uv * area, vec2(0.5), area - vec2(0.5));
+    return texel / vec2<f32>(textureDimensions(depth_prepass_texture));
+}
+
 fn depth_sample_linear(uv: vec2<f32>, tex_size: vec2<f32>) -> f32 {
     @if(USE_DEPTH_SAMPLERS)
-    return textureSampleLevel(depth_prepass_texture, depth_linear_sampler, uv, 0u);
+    return textureSampleLevel(depth_prepass_texture, depth_linear_sampler, depth_uv(uv), 0u);
     @else
-    return depth_sample_bilinear_clamped(uv, tex_size);
+    return depth_sample_bilinear_clamped(depth_uv(uv), tex_size);
 }
 
 fn depth_sample_nearest(uv: vec2<f32>, tex_size: vec2<f32>) -> f32 {
     @if(USE_DEPTH_SAMPLERS)
-    return textureSampleLevel(depth_prepass_texture, depth_nearest_sampler, uv, 0u);
+    return textureSampleLevel(depth_prepass_texture, depth_nearest_sampler, depth_uv(uv), 0u);
     @else
-    return depth_sample_nearest_clamped(uv, tex_size);
+    return depth_sample_nearest_clamped(depth_uv(uv), tex_size);
 }
 
 // Main code
@@ -502,7 +512,8 @@ fn depth_ray_march_march(raymarch: ptr<function, DepthRayMarch>) -> DepthRayMarc
     let ray_end_uv = ndc_to_uv((*raymarch).ray_end_cs.xy);
 
     let ray_uv_delta = ray_end_uv - ray_start_uv;
-    let ray_len_px = ray_uv_delta * (*raymarch).depth_tex_size;
+    // bevy-render-targets patch: in the view's pixels (see `depth_uv`).
+    let ray_len_px = ray_uv_delta * view.viewport.zw;
 
     let min_px_per_step = 1u;
     let step_count = max(

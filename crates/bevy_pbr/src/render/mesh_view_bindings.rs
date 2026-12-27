@@ -629,6 +629,113 @@ pub struct MeshViewBindGroup {
     pub empty: BindGroup,
 }
 
+/// bevy-render-targets patch: the views' bind groups are kept. `false` makes
+/// them again each frame as upstream does, for one run measured both ways.
+pub static MESH_VIEW_BIND_GROUPS_ARE_KEPT: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
+/// bevy-render-targets patch: the views' bind groups are kept. How many times
+/// a view's three bind groups have been made since the start: a count that
+/// goes on rising by one for each view each frame says something they bind is
+/// made anew each frame, and nothing is being kept.
+pub static MESH_VIEW_BIND_GROUPS_MADE: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// bevy-render-targets patch: the views' bind groups are kept.
+///
+/// Upstream makes the three bind groups of every view every frame: some
+/// thirty-five entries looked up, checked and tracked by wgpu for the main
+/// one. Almost nothing they bind is another buffer, view or sampler from one
+/// frame to the next; what changes is the offsets into the uniform buffers,
+/// which are no part of a bind group. Each view's are held here with what
+/// they were made from, and made again when any entry is another resource or
+/// the layout is another one.
+#[derive(Default)]
+pub struct KeptMeshViewBindGroups {
+    views: bevy_ecs::entity::EntityHashMap<KeptMeshViewBindGroup>,
+    frame: u32,
+}
+
+struct KeptMeshViewBindGroup {
+    key: [u64; 2],
+    main: BindGroup,
+    binding_array: BindGroup,
+    empty: BindGroup,
+    /// The frame it was last used in: a view that is gone gives its up, and
+    /// with them the textures and buffers they hold.
+    frame: u32,
+}
+
+/// What the bind groups of a view would be made from: the layout, and every
+/// entry's binding and the buffer (with its offset and size), view or sampler
+/// bound there, as wgpu tells its own resources apart. Two hashes of it, so
+/// that taking two sets of resources for one is not a thing that happens.
+/// `None` for an entry of a kind this does not know how to tell apart.
+fn mesh_view_bind_group_key(
+    layout_key: MeshPipelineViewLayoutKey,
+    main: &[BindGroupEntry],
+    binding_array: &[BindGroupEntry],
+) -> Option<[u64; 2]> {
+    use core::hash::{BuildHasher, Hash, Hasher};
+
+    let mut hashers = [
+        bevy_platform::hash::FixedHasher.build_hasher(),
+        bevy_platform::hash::FixedHasher.build_hasher(),
+    ];
+    hashers[1].write_u64(0x9e37_79b9_7f4a_7c15);
+    for hasher in &mut hashers {
+        layout_key.bits().hash(hasher);
+        for (group, entries) in [main, binding_array].into_iter().enumerate() {
+            group.hash(hasher);
+            entries.len().hash(hasher);
+            for entry in entries {
+                entry.binding.hash(hasher);
+                match &entry.resource {
+                    BindingResource::Buffer(buffer) => {
+                        0u8.hash(hasher);
+                        buffer.buffer.hash(hasher);
+                        buffer.offset.hash(hasher);
+                        buffer.size.hash(hasher);
+                    }
+                    BindingResource::BufferArray(buffers) => {
+                        1u8.hash(hasher);
+                        buffers.len().hash(hasher);
+                        for buffer in buffers.iter() {
+                            buffer.buffer.hash(hasher);
+                            buffer.offset.hash(hasher);
+                            buffer.size.hash(hasher);
+                        }
+                    }
+                    BindingResource::Sampler(sampler) => {
+                        2u8.hash(hasher);
+                        sampler.hash(hasher);
+                    }
+                    BindingResource::SamplerArray(samplers) => {
+                        3u8.hash(hasher);
+                        samplers.len().hash(hasher);
+                        for sampler in samplers.iter() {
+                            sampler.hash(hasher);
+                        }
+                    }
+                    BindingResource::TextureView(view) => {
+                        4u8.hash(hasher);
+                        view.hash(hasher);
+                    }
+                    BindingResource::TextureViewArray(views) => {
+                        5u8.hash(hasher);
+                        views.len().hash(hasher);
+                        for view in views.iter() {
+                            view.hash(hasher);
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        }
+    }
+    Some([hashers[0].finish(), hashers[1].finish()])
+}
+
 pub fn prepare_mesh_view_bind_groups(
     mut commands: Commands,
     (render_device, pipeline_cache, render_adapter): (
@@ -686,13 +793,23 @@ pub fn prepare_mesh_view_bind_groups(
         Res<ContactShadowsBuffer>,
         Res<OitBuffers>,
     ),
-    (decals_buffer, render_decals, atmosphere_sampler, blue_noise, area_light_luts, dfg_lut): (
+    (
+        decals_buffer,
+        render_decals,
+        atmosphere_sampler,
+        blue_noise,
+        area_light_luts,
+        dfg_lut,
+        mut kept_bind_groups,
+    ): (
         Res<DecalsBuffer>,
         Res<RenderClusteredDecals>,
         Option<Res<AtmosphereSampler>>,
         Res<Bluenoise>,
         Res<AreaLightLuts>,
         Res<DfgLut>,
+        // bevy-render-targets patch: the views' bind groups are kept
+        bevy_ecs::system::Local<KeptMeshViewBindGroups>,
     ),
     // TODO: Figure out how to reuse the memory. `BindGroupEntry` is non-send on wasm with atomics.
     #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
@@ -700,6 +817,12 @@ pub fn prepare_mesh_view_bind_groups(
     #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
     mut entries_binding_array_cache: bevy_ecs::system::Local<Vec<BindGroupEntry>>,
 ) {
+    // bevy-render-targets patch: the views' bind groups are kept
+    let kept_from_frame_to_frame =
+        MESH_VIEW_BIND_GROUPS_ARE_KEPT.load(core::sync::atomic::Ordering::Relaxed);
+    kept_bind_groups.frame = kept_bind_groups.frame.wrapping_add(1);
+    let frame = kept_bind_groups.frame;
+
     if let (
         Some(view_binding),
         Some(light_binding),
@@ -1016,24 +1139,72 @@ pub fn prepare_mesh_view_bind_groups(
                 ));
             }
 
-            let layout = mesh_pipeline.get_view_layout(layout_key);
+            // bevy-render-targets patch: the views' bind groups are kept.
+            // The offsets go on the view each frame; the bind groups are the
+            // ones held where they were made from these same resources.
+            let key = if kept_from_frame_to_frame {
+                mesh_view_bind_group_key(
+                    layout_key,
+                    &entries.entries,
+                    &entries_binding_array.entries,
+                )
+            } else {
+                None
+            };
+            let held = kept_bind_groups
+                .views
+                .get_mut(&entity)
+                .filter(|held| key == Some(held.key));
+            let (main, binding_array, empty) = match held {
+                Some(held) => {
+                    held.frame = frame;
+                    (
+                        held.main.clone(),
+                        held.binding_array.clone(),
+                        held.empty.clone(),
+                    )
+                }
+                None => {
+                    MESH_VIEW_BIND_GROUPS_MADE
+                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    let layout = mesh_pipeline.get_view_layout(layout_key);
+                    let made = (
+                        render_device.create_bind_group(
+                            "mesh_view_bind_group",
+                            &pipeline_cache.get_bind_group_layout(&layout.main_layout),
+                            &entries,
+                        ),
+                        render_device.create_bind_group(
+                            "mesh_view_bind_group_binding_array",
+                            &pipeline_cache.get_bind_group_layout(&layout.binding_array_layout),
+                            &entries_binding_array,
+                        ),
+                        render_device.create_bind_group(
+                            "mesh_view_bind_group_empty",
+                            &pipeline_cache.get_bind_group_layout(&layout.empty_layout),
+                            &[],
+                        ),
+                    );
+                    if let Some(key) = key {
+                        kept_bind_groups.views.insert(
+                            entity,
+                            KeptMeshViewBindGroup {
+                                key,
+                                main: made.0.clone(),
+                                binding_array: made.1.clone(),
+                                empty: made.2.clone(),
+                                frame,
+                            },
+                        );
+                    }
+                    made
+                }
+            };
             commands.entity(entity).insert((MeshViewBindGroup {
                 main_offsets: offsets,
-                main: render_device.create_bind_group(
-                    "mesh_view_bind_group",
-                    &pipeline_cache.get_bind_group_layout(&layout.main_layout),
-                    &entries,
-                ),
-                binding_array: render_device.create_bind_group(
-                    "mesh_view_bind_group_binding_array",
-                    &pipeline_cache.get_bind_group_layout(&layout.binding_array_layout),
-                    &entries_binding_array,
-                ),
-                empty: render_device.create_bind_group(
-                    "mesh_view_bind_group_empty",
-                    &pipeline_cache.get_bind_group_layout(&layout.empty_layout),
-                    &[],
-                ),
+                main,
+                binding_array,
+                empty,
             },));
 
             #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
@@ -1053,4 +1224,7 @@ pub fn prepare_mesh_view_bind_groups(
             }
         }
     }
+
+    // bevy-render-targets patch: the views' bind groups are kept
+    kept_bind_groups.views.retain(|_, held| held.frame == frame);
 }

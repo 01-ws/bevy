@@ -25,6 +25,9 @@ use tracing::{error, info, trace, warn};
 use crate::{MeshPipeline, RenderViewLightProbes};
 
 pub(crate) mod gpu;
+// bevy-render-targets patch: the two switches of the kept clustering buffers,
+// where a program can reach them.
+pub use gpu::{EMPTY_CLUSTERING_IS_SKIPPED, VIEW_CLUSTER_BUFFERS_ARE_KEPT};
 
 // NOTE: this must be kept in sync with the same constants in
 // `mesh_view_types.wesl`.
@@ -737,6 +740,24 @@ impl ViewClusterBindings {
                     .data
                     .extend(iter::repeat_n(0, elements));
                 self.n_indices += elements;
+            }
+        }
+    }
+
+    /// bevy-render-targets patch: whether these are buffers GPU clustering made
+    /// for `clusters` clusters and `indices` indices, and so can be kept for
+    /// another frame of the same size.
+    pub(crate) fn holds_for_gpu_clustering(&self, clusters: usize, indices: usize) -> bool {
+        match &self.buffers {
+            ViewClusterBuffers::Uniform { .. } => false,
+            ViewClusterBuffers::Storage {
+                clusterable_object_index_lists,
+                cluster_offsets_and_counts,
+            } => {
+                cluster_offsets_and_counts.buffer().is_some()
+                    && clusterable_object_index_lists.buffer().is_some()
+                    && cluster_offsets_and_counts.get().data.len() == clusters
+                    && clusterable_object_index_lists.get().data.len() == indices
             }
         }
     }

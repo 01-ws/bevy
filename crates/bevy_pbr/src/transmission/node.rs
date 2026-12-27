@@ -57,14 +57,16 @@ pub fn main_transmissive_pass_3d(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
-    let render_pass_descriptor = RenderPassDescriptor {
-        label: Some("main_transmissive_pass_3d"),
-        color_attachments: &[Some(target.get_color_attachment())],
-        depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    };
+    // bevy-render-targets patch: the multisampled picture is resolved once.
+    // With nothing to draw no pass is begun, and no attachment is taken for one.
+    if transmissive_phase.items.is_empty() {
+        return;
+    }
+
+    // bevy-render-targets patch: the multisampled picture is resolved once.
+    // The colour attachment is taken for each pass begun, since each leaves
+    // the picture unresolved again; the depth attachment once, as upstream.
+    let depth_stencil_attachment = Some(depth.get_attachment(StoreOp::Store));
 
     if !transmissive_phase.items.is_empty() {
         let steps = transmission_settings.steps;
@@ -75,6 +77,25 @@ pub fn main_transmissive_pass_3d(
             // `transmissive_phase.items` are depth sorted, so we split them into N = `steps`
             // ranges, rendering them back-to-front in multiple steps, allowing multiple levels of transparency.
             for range in split_range(0..transmissive_phase.items.len(), steps) {
+                // bevy-render-targets patch: the multisampled picture is
+                // resolved once. The copy reads the resolved picture, so what
+                // the passes before this one left is resolved first.
+                if let Some(attachment) = target.take_unresolved_color_attachment() {
+                    let time_span =
+                        diagnostics.time_span(ctx.command_encoder(), "resolve_before_transmission");
+                    drop(
+                        ctx.command_encoder()
+                            .begin_render_pass(&RenderPassDescriptor {
+                                label: Some("resolve_before_transmission"),
+                                color_attachments: &[Some(attachment)],
+                                depth_stencil_attachment: None,
+                                timestamp_writes: None,
+                                occlusion_query_set: None,
+                                multiview_mask: None,
+                            }),
+                    );
+                    time_span.end(ctx.command_encoder());
+                }
                 // Copy the main texture to the transmission texture
                 ctx.command_encoder().copy_texture_to_texture(
                     target.main_texture().as_image_copy(),
@@ -82,7 +103,15 @@ pub fn main_transmissive_pass_3d(
                     physical_target_size.to_extents(),
                 );
 
-                let mut render_pass = ctx.begin_tracked_render_pass(render_pass_descriptor.clone());
+                let color_attachments = [Some(target.get_color_attachment_resolved_later())];
+                let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+                    label: Some("main_transmissive_pass_3d"),
+                    color_attachments: &color_attachments,
+                    depth_stencil_attachment: depth_stencil_attachment.clone(),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
                 let pass_span =
                     diagnostics.pass_span(&mut render_pass, "main_transmissive_pass_3d");
 
@@ -99,7 +128,15 @@ pub fn main_transmissive_pass_3d(
                 pass_span.end(&mut render_pass);
             }
         } else {
-            let mut render_pass = ctx.begin_tracked_render_pass(render_pass_descriptor);
+            let color_attachments = [Some(target.get_color_attachment_resolved_later())];
+            let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+                label: Some("main_transmissive_pass_3d"),
+                color_attachments: &color_attachments,
+                depth_stencil_attachment,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
             let pass_span = diagnostics.pass_span(&mut render_pass, "main_transmissive_pass_3d");
 
             if let Some(viewport) =

@@ -5,6 +5,7 @@ use bevy_asset::{Asset, AssetEventSystems, AssetId, AssetServer, UntypedAssetId}
 use bevy_camera::visibility::ViewVisibility;
 use bevy_core_pipeline::core_3d::TransparentSortingInfo3d;
 use bevy_core_pipeline::deferred::{AlphaMask3dDeferred, Opaque3dDeferred};
+use bevy_core_pipeline::prepass::DeferredPrepass;
 use bevy_core_pipeline::prepass::{AlphaMask3dPrepass, Opaque3dPrepass};
 use bevy_core_pipeline::{
     core_3d::{AlphaMask3d, Opaque3d, Opaque3dBatchSetKey, Opaque3dBinKey, Transparent3d},
@@ -63,7 +64,6 @@ use bevy_render::{
 };
 use bevy_render::{mesh::allocator::MeshAllocator, sync_world::MainEntityHashMap};
 use bevy_shader::{Shader, ShaderDefVal};
-use bevy_utils::Parallel;
 use core::{
     any::{Any, TypeId},
     hash::Hash,
@@ -740,9 +740,9 @@ fn mark_meshes_as_changed_if_their_materials_changed<M>(
 ) where
     M: Material,
 {
-    changed_meshes_query.par_iter_mut().for_each(|mut mesh| {
+    for mut mesh in &mut changed_meshes_query {
         mesh.set_changed();
-    });
+    }
 }
 
 /// Fills the [`RenderMaterialInstances`] resources from the meshes in the
@@ -922,7 +922,6 @@ pub fn check_entities_needing_specialization<M>(
             With<MeshMaterial3d<M>>,
         ),
     >,
-    mut par_local: Local<Parallel<Vec<Entity>>>,
     mut entities_needing_specialization: ResMut<EntitiesNeedingSpecialization<M>>,
     mut removed_mesh_3d_components: RemovedComponents<Mesh3d>,
     mut removed_mesh_material_3d_components: RemovedComponents<MeshMaterial3d<M>>,
@@ -933,10 +932,9 @@ pub fn check_entities_needing_specialization<M>(
     entities_needing_specialization.removed.clear();
 
     // Gather all entities that need their specializations regenerated.
-    needs_specialization
-        .par_iter()
-        .for_each(|entity| par_local.borrow_local_mut().push(entity));
-    par_local.drain_into(&mut entities_needing_specialization.changed);
+    entities_needing_specialization
+        .changed
+        .extend(needs_specialization.iter());
 
     // All entities that removed their `Mesh3d` or `MeshMaterial3d` components
     // need to have their specializations removed as well.
@@ -1095,6 +1093,12 @@ pub(crate) fn specialize_material_meshes(
                     continue;
                 };
                 let Some(mesh) = render_meshes.get(mesh_instance.mesh_asset_id()) else {
+                    // bevy-render-targets patch: retry specialization once the mesh is ready
+                    // (bevyengine/bevy#25815, merged after 0.20.1). Skipped without a retry, an
+                    // entity whose mesh was held back (RenderAssetBytesPerFrame) was never drawn.
+                    view_pending_mesh_material_queues
+                        .current_frame
+                        .insert((*render_entity, *visible_entity));
                     continue;
                 };
                 let Some(material) = render_materials.get(material_instance.asset_id) else {
@@ -1205,12 +1209,13 @@ pub fn queue_material_meshes(
         &ExtractedView,
         &RenderVisibleEntities,
         Has<ScreenSpaceTransmission>,
+        Has<DeferredPrepass>,
     )>,
     specialized_material_pipeline_cache: ResMut<SpecializedMaterialPipelineCache>,
     dirty_specializations: Res<DirtySpecializations>,
     mut mesh_instances_queued_this_iteration_scratch_space: Local<MainEntityHashSet>,
 ) {
-    for (view, visible_entities, has_transmission) in &views {
+    for (view, visible_entities, has_transmission, view_deferred) in &views {
         let (
             Some(opaque_phase),
             Some(alpha_mask_phase),
@@ -1347,7 +1352,11 @@ pub fn queue_material_meshes(
                     });
                 }
                 RenderPhaseType::Opaque => {
-                    if material.properties.render_method == OpaqueRendererMethod::Deferred {
+                    // A deferred material is drawn by the deferred passes only in a view
+                    // that has them; a view without a deferred prepass draws it forward.
+                    if view_deferred
+                        && material.properties.render_method == OpaqueRendererMethod::Deferred
+                    {
                         // Even though we aren't going to insert the entity into
                         // a bin, we still want to update its cache entry. That
                         // way, we know we don't need to re-examine it in future
@@ -1387,7 +1396,11 @@ pub fn queue_material_meshes(
                 }
                 // Alpha mask
                 RenderPhaseType::AlphaMask => {
-                    if material.properties.render_method == OpaqueRendererMethod::Deferred {
+                    // A deferred material is drawn by the deferred passes only in a view
+                    // that has them; a view without a deferred prepass draws it forward.
+                    if view_deferred
+                        && material.properties.render_method == OpaqueRendererMethod::Deferred
+                    {
                         // Even though we aren't going to insert the entity into
                         // a bin, we still want to update its cache entry. That
                         // way, we know we don't need to re-examine it in future

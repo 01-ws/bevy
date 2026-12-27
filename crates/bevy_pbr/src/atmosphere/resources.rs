@@ -3,7 +3,7 @@ use crate::{
 };
 use bevy_asset::{load_embedded_asset, AssetId, Handle};
 use bevy_camera::{Camera, Camera3d};
-use bevy_core_pipeline::FullscreenShader;
+use bevy_core_pipeline::{core_3d::CORE_3D_DEPTH_FORMAT, FullscreenShader};
 use bevy_derive::Deref;
 use bevy_ecs::{
     component::Component,
@@ -297,13 +297,48 @@ impl FromWorld for AtmosphereLutPipelines {
     }
 }
 
-#[derive(Component)]
-pub(crate) struct RenderSkyPipelineId(pub CachedRenderPipelineId);
+/// bevy-render-targets patch: the sky once a pixel on a multisampled view.
+/// `whole` is the one draw of a view that is not multisampled, or of a
+/// multisampled one drawn once a sample; `parts` the two draws of a
+/// multisampled one drawn once a pixel. One of the two is set.
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RenderSkyPipelineId {
+    pub whole: Option<CachedRenderPipelineId>,
+    pub parts: Option<(CachedRenderPipelineId, CachedRenderPipelineId)>,
+}
+
+/// bevy-render-targets patch: the sky once a pixel on a multisampled view.
+///
+/// The correction that gives each sample what its own depth asks for ran the
+/// sky's shader once a sample: 9.2 million times a frame at 1920x1200 with
+/// four samples, for 2.3 million pixels. With this the pass has the view's
+/// depth as a read-only attachment and two draws, one that only the samples
+/// that are sky pass and one that only the samples that hold a thing pass,
+/// each shaded once a pixel (`render_sky.wesl`). `false` draws once a sample
+/// as before, for one run measured both ways.
+pub static SKY_ONCE_A_PIXEL: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
+/// Which samples a sky pipeline shades.
+#[derive(Copy, Clone, Hash, PartialEq, Eq)]
+pub(crate) enum RenderSkyPart {
+    /// Every sample, by what its depth says: the one draw.
+    Whole,
+    /// The samples that are sky, once a pixel.
+    Sky,
+    /// The samples that hold a thing, once a pixel.
+    Things,
+}
 
 #[derive(Copy, Clone, Hash, PartialEq, Eq)]
 pub(crate) struct RenderSkyPipelineKey {
     pub msaa_samples: u32,
     pub dual_source_blending: bool,
+    /// bevy-render-targets patch: the sky once a pixel on a multisampled view.
+    pub part: RenderSkyPart,
+    /// bevy-render-targets patch: the format of the view's picture, which
+    /// upstream takes to be `Rgba16Float`.
+    pub format: TextureFormat,
 }
 
 impl SpecializedRenderPipeline for RenderSkyBindGroupLayouts {
@@ -314,7 +349,34 @@ impl SpecializedRenderPipeline for RenderSkyBindGroupLayouts {
 
         if key.msaa_samples > 1 {
             shader_defs.push("MULTISAMPLED".into());
+            // bevy-render-targets patch: the sky once a pixel on a multisampled view.
+            shader_defs.push(
+                match key.part {
+                    RenderSkyPart::Whole => "EVERY_SAMPLE",
+                    RenderSkyPart::Sky => "SKY_SAMPLES",
+                    RenderSkyPart::Things => "THING_SAMPLES",
+                }
+                .into(),
+            );
         }
+        // bevy-render-targets patch: the sky once a pixel on a multisampled
+        // view. The triangle is at depth 0, the far plane of a reversed
+        // depth and what a sample holds where nothing was drawn: only such a
+        // sample is not nearer than it, and every other is.
+        let depth_stencil = match key.part {
+            RenderSkyPart::Whole => None,
+            RenderSkyPart::Sky | RenderSkyPart::Things => Some(DepthStencilState {
+                format: CORE_3D_DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(if key.part == RenderSkyPart::Sky {
+                    CompareFunction::GreaterEqual
+                } else {
+                    CompareFunction::Less
+                }),
+                stencil: StencilState::default(),
+                bias: DepthBiasState::default(),
+            }),
+        };
         if key.dual_source_blending {
             shader_defs.push("DUAL_SOURCE_BLENDING".into());
         }
@@ -326,7 +388,17 @@ impl SpecializedRenderPipeline for RenderSkyBindGroupLayouts {
         };
 
         RenderPipelineDescriptor {
-            label: Some(format!("render_sky_pipeline_{}", key.msaa_samples).into()),
+            label: Some(
+                match key.part {
+                    RenderSkyPart::Whole => format!("render_sky_pipeline_{}", key.msaa_samples),
+                    RenderSkyPart::Sky => format!("render_sky_pipeline_{}_sky", key.msaa_samples),
+                    RenderSkyPart::Things => {
+                        format!("render_sky_pipeline_{}_things", key.msaa_samples)
+                    }
+                }
+                .into(),
+            ),
+            depth_stencil,
             layout: vec![if key.msaa_samples == 1 {
                 self.render_sky.clone()
             } else {
@@ -337,7 +409,7 @@ impl SpecializedRenderPipeline for RenderSkyBindGroupLayouts {
                 shader: self.fragment_shader.clone(),
                 shader_defs,
                 targets: vec![Some(ColorTargetState {
-                    format: TextureFormat::Rgba16Float,
+                    format: key.format,
                     blend: Some(BlendState {
                         color: BlendComponent {
                             src_factor: BlendFactor::One,
@@ -364,25 +436,51 @@ impl SpecializedRenderPipeline for RenderSkyBindGroupLayouts {
 }
 
 pub(super) fn queue_render_sky_pipelines(
-    views: Query<(Entity, &Msaa), (With<Camera>, With<ExtractedAtmosphere>)>,
+    views: Query<
+        (Entity, &Msaa, &bevy_render::view::ExtractedView, Option<&RenderSkyPipelineId>),
+        (With<Camera>, With<ExtractedAtmosphere>),
+    >,
     pipeline_cache: Res<PipelineCache>,
     layouts: Res<RenderSkyBindGroupLayouts>,
     mut specializer: ResMut<SpecializedRenderPipelines<RenderSkyBindGroupLayouts>>,
     render_device: Res<RenderDevice>,
     mut commands: Commands,
 ) {
-    for (entity, msaa) in &views {
-        let id = specializer.specialize(
-            &pipeline_cache,
-            &layouts,
-            RenderSkyPipelineKey {
-                msaa_samples: msaa.samples(),
-                dual_source_blending: render_device
-                    .features()
-                    .contains(WgpuFeatures::DUAL_SOURCE_BLENDING),
-            },
-        );
-        commands.entity(entity).insert(RenderSkyPipelineId(id));
+    let dual_source_blending = render_device
+        .features()
+        .contains(WgpuFeatures::DUAL_SOURCE_BLENDING);
+    // bevy-render-targets patch: the sky once a pixel on a multisampled view.
+    let once_a_pixel = SKY_ONCE_A_PIXEL.load(core::sync::atomic::Ordering::Relaxed);
+    for (entity, msaa, view, held) in &views {
+        let mut specialize = |part| {
+            specializer.specialize(
+                &pipeline_cache,
+                &layouts,
+                RenderSkyPipelineKey {
+                    msaa_samples: msaa.samples(),
+                    dual_source_blending,
+                    part,
+                    format: view.target_format,
+                },
+            )
+        };
+        let id = if once_a_pixel && msaa.samples() > 1 {
+            RenderSkyPipelineId {
+                whole: None,
+                parts: Some((
+                    specialize(RenderSkyPart::Sky),
+                    specialize(RenderSkyPart::Things),
+                )),
+            }
+        } else {
+            RenderSkyPipelineId {
+                whole: Some(specialize(RenderSkyPart::Whole)),
+                parts: None,
+            }
+        };
+        if held != Some(&id) {
+            commands.entity(entity).insert(id);
+        }
     }
 }
 
@@ -600,7 +698,48 @@ pub(crate) struct AtmosphereBindGroups {
     pub sky_view_lut: BindGroup,
     pub aerial_view_lut: BindGroup,
     pub render_sky: BindGroup,
+    /// bevy-render-targets patch: the sky's bind groups are kept. What the
+    /// four of the tables were made from, and the sky's own two more.
+    luts_key: AtmosphereBindGroupsKey,
+    render_sky_key: (TextureViewId, bool),
 }
+
+/// bevy-render-targets patch: the sky's bind groups are kept.
+///
+/// Everything the bind groups of a view's atmosphere bind: the five uniform
+/// buffers, the medium's two tables, the atmosphere's four and the two
+/// samplers. Upstream makes the five bind groups again for each view each
+/// frame; none of these changes from one frame to the next unless a buffer
+/// grows or the texture cache hands out another table.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AtmosphereBindGroupsKey {
+    uniforms: [Option<BufferId>; 5],
+    medium: [TextureViewId; 2],
+    luts: [TextureViewId; 4],
+    samplers: [SamplerId; 2],
+}
+
+impl AtmosphereBindGroupsKey {
+    /// bevy-render-targets patch: the sky's fixed tables are kept. The two
+    /// tables that do not depend on the view: transmittance and
+    /// multiscattering.
+    pub(crate) fn fixed_tables(&self) -> [TextureViewId; 2] {
+        [self.luts[0], self.luts[1]]
+    }
+}
+
+impl AtmosphereBindGroups {
+    /// bevy-render-targets patch: the sky's fixed tables are kept. What the
+    /// bind groups of the tables bind.
+    pub(crate) fn tables_key(&self) -> AtmosphereBindGroupsKey {
+        self.luts_key
+    }
+}
+
+/// bevy-render-targets patch: the sky's bind groups are kept. `false` makes
+/// them again each frame as upstream does, for one run measured both ways.
+pub static ATMOSPHERE_BIND_GROUPS_ARE_KEPT: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
 
 #[derive(Copy, Clone, Debug, thiserror::Error)]
 enum AtmosphereBindGroupError {
@@ -626,6 +765,8 @@ pub(super) fn prepare_atmosphere_bind_groups(
             &AtmosphereTextures,
             &ViewDepthStencilTexture,
             &Msaa,
+            // bevy-render-targets patch: the sky's bind groups are kept
+            Option<&AtmosphereBindGroups>,
         ),
         (With<Camera3d>, With<ExtractedAtmosphere>),
     >,
@@ -670,7 +811,18 @@ pub(super) fn prepare_atmosphere_bind_groups(
         .binding()
         .ok_or(AtmosphereBindGroupError::LightUniforms)?;
 
-    for (entity, atmosphere, textures, view_depth_texture, msaa) in &views {
+    // bevy-render-targets patch: the sky's bind groups are kept
+    let kept_from_frame_to_frame =
+        ATMOSPHERE_BIND_GROUPS_ARE_KEPT.load(core::sync::atomic::Ordering::Relaxed);
+    let uniforms = [
+        atmosphere_uniforms.uniforms().buffer().map(Buffer::id),
+        settings_uniforms.uniforms().buffer().map(Buffer::id),
+        atmosphere_transforms.uniforms().buffer().map(Buffer::id),
+        view_uniforms.uniforms.buffer().map(Buffer::id),
+        lights_uniforms.view_gpu_lights.buffer().map(Buffer::id),
+    ];
+
+    for (entity, atmosphere, textures, view_depth_texture, msaa, kept) in &views {
         let Some(depth_view) = view_depth_texture
             .attachment
             .depth_stencil_views()
@@ -682,6 +834,38 @@ pub(super) fn prepare_atmosphere_bind_groups(
             .get(atmosphere.medium)
             .ok_or(ScatteringMediumMissingError(atmosphere.medium))?;
 
+        // bevy-render-targets patch: the sky's bind groups are kept. The four
+        // of the tables when nothing they bind is another buffer, view or
+        // sampler; the sky's own when the view's depth is the same view too.
+        let luts_key = AtmosphereBindGroupsKey {
+            uniforms,
+            medium: [
+                gpu_medium.density_lut_view.id(),
+                gpu_medium.scattering_lut_view.id(),
+            ],
+            luts: [
+                textures.transmittance_lut.default_view.id(),
+                textures.multiscattering_lut.default_view.id(),
+                textures.sky_view_lut.default_view.id(),
+                textures.aerial_view_lut.default_view.id(),
+            ],
+            samplers: [medium_sampler.sampler().id(), (**atmosphere_sampler).id()],
+        };
+        let render_sky_key = (depth_view.id(), *msaa == Msaa::Off);
+        let kept = kept.filter(|kept| kept_from_frame_to_frame && kept.luts_key == luts_key);
+        if kept.is_some_and(|kept| kept.render_sky_key == render_sky_key) {
+            continue;
+        }
+        let kept_luts = kept.map(|kept| {
+            (
+                kept.transmittance_lut.clone(),
+                kept.multiscattering_lut.clone(),
+                kept.sky_view_lut.clone(),
+                kept.aerial_view_lut.clone(),
+            )
+        });
+
+        let make_luts = || {
         let transmittance_lut = render_device.create_bind_group(
             "transmittance_lut_bind_group",
             &pipeline_cache.get_bind_group_layout(&layouts.transmittance_lut),
@@ -762,6 +946,16 @@ pub(super) fn prepare_atmosphere_bind_groups(
             )),
         );
 
+        (
+            transmittance_lut,
+            multiscattering_lut,
+            sky_view_lut,
+            aerial_view_lut,
+        )
+        };
+        let (transmittance_lut, multiscattering_lut, sky_view_lut, aerial_view_lut) =
+            kept_luts.unwrap_or_else(make_luts);
+
         let render_sky = render_device.create_bind_group(
             "render_sky_bind_group",
             &pipeline_cache.get_bind_group_layout(if *msaa == Msaa::Off {
@@ -797,6 +991,8 @@ pub(super) fn prepare_atmosphere_bind_groups(
             sky_view_lut,
             aerial_view_lut,
             render_sky,
+            luts_key,
+            render_sky_key,
         });
     }
 
