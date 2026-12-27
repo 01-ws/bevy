@@ -1,11 +1,29 @@
 use super::{prepare::SolariLightingResources, SolariLighting};
 use bevy_camera::Camera;
-use bevy_ecs::system::{Commands, ResMut};
+use bevy_ecs::{
+    query::QueryState,
+    system::{Commands, Local, ResMut},
+};
 use bevy_pbr::deferred::SkipDeferredLighting;
 use bevy_render::{sync_world::RenderEntity, MainWorld};
 
-pub fn extract_solari_lighting(mut main_world: ResMut<MainWorld>, mut commands: Commands) {
-    let mut cameras_3d = main_world.query::<(RenderEntity, &Camera, Option<&mut SolariLighting>)>();
+// bevy-render-targets patch: the query over the main world is kept from one frame to the
+// next. `World::query` built a new one every frame, matching every archetype of the main
+// world again, whether or not any camera has `SolariLighting`.
+pub fn extract_solari_lighting(
+    mut main_world: ResMut<MainWorld>,
+    mut commands: Commands,
+    mut cameras_3d: Local<
+        Option<
+            QueryState<(
+                RenderEntity,
+                &'static Camera,
+                Option<&'static mut SolariLighting>,
+            )>,
+        >,
+    >,
+) {
+    let cameras_3d = cameras_3d.get_or_insert_with(|| main_world.query());
 
     for (entity, camera, solari_lighting) in cameras_3d.iter_mut(&mut main_world) {
         let mut entity_commands = commands
