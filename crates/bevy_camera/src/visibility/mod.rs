@@ -45,6 +45,7 @@ pub use render_layers::*;
 use bevy_app::{Plugin, PostUpdate, ValidateParentHasComponentPlugin};
 use bevy_asset::prelude::AssetChanged;
 use bevy_asset::{AssetEventSystems, Assets};
+use bevy_ecs::batching::BatchingStrategy;
 use bevy_ecs::prelude::*;
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_transform::{components::GlobalTransform, TransformSystems};
@@ -542,6 +543,31 @@ impl Plugin for VisibilityPlugin {
     }
 }
 
+// bevy-render-targets patch: the passes of this file over every entity were each cut into as
+// many tasks as the largest table has rows divided by the threads of the pool allows (a
+// world of some thousands of entities in many tables makes fifty to a hundred tasks of a
+// few dozen rows), and handing those out cost ten to twenty times the work in them. A pass
+// whose queries hold fewer rows than `SERIAL_BELOW` is now made on the calling thread, and a
+// larger one is cut into tasks of at least `PARALLEL_ROWS` rows.
+
+/// A pass over fewer rows than this is made on the thread that runs the system.
+const SERIAL_BELOW: usize = 8192;
+
+/// The fewest rows a task of a parallel pass is given.
+const PARALLEL_ROWS: usize = 2048;
+
+/// The fewest rows a task of the culling pass is given: a row there is a frustum test, not
+/// a flag.
+const PARALLEL_CULLED_ROWS: usize = 1024;
+
+/// Whether a query's iterator, by the most rows it can yield, is a pass to make on the
+/// calling thread. The count is of the rows of the tables the query matches, whatever its
+/// filters let through, and is had without visiting one.
+#[inline]
+fn few_rows(size_hint: (usize, Option<usize>)) -> bool {
+    size_hint.1.is_some_and(|rows| rows < SERIAL_BELOW)
+}
+
 /// Add this component to an entity to prevent its `AABB` from being automatically recomputed.
 ///
 /// This is useful if entities are already spawned with a correct `Aabb` component, or you have
@@ -582,8 +608,19 @@ pub fn calculate_bounds(
         }
     }
 
+    // bevy-render-targets patch: see `SERIAL_BELOW`.
+    if few_rows(update_aabb.iter().size_hint()) {
+        for (mesh_handle, mut old_aabb) in &mut update_aabb {
+            if let Some(aabb) = meshes.get(mesh_handle).and_then(MeshAabb::get_aabb) {
+                *old_aabb = aabb;
+            }
+        }
+        return;
+    }
+
     update_aabb
         .par_iter_mut()
+        .batching_strategy(BatchingStrategy::new().min_batch_size(PARALLEL_ROWS))
         .for_each(|(mesh_handle, mut old_aabb)| {
             if let Some(aabb) = meshes.get(mesh_handle).and_then(MeshAabb::get_aabb) {
                 *old_aabb = aabb;
@@ -731,9 +768,20 @@ fn propagate_recursive(
 /// Track entities that were visible last frame, used to granularly update
 /// [`ViewVisibility`] this frame without spurious `Change` detecation.
 fn reset_view_visibility(mut reset_query: Query<&mut ViewVisibility, Without<NoCpuCulling>>) {
-    reset_query.par_iter_mut().for_each(|mut view_visibility| {
-        view_visibility.bypass_change_detection().update();
-    });
+    // bevy-render-targets patch: see `SERIAL_BELOW`.
+    if few_rows(reset_query.iter().size_hint()) {
+        for mut view_visibility in &mut reset_query {
+            view_visibility.bypass_change_detection().update();
+        }
+        return;
+    }
+
+    reset_query
+        .par_iter_mut()
+        .batching_strategy(BatchingStrategy::new().min_batch_size(PARALLEL_ROWS))
+        .for_each(|mut view_visibility| {
+            view_visibility.bypass_change_detection().update();
+        });
 }
 
 /// System updating the visibility of entities, other than those that have opted
@@ -783,7 +831,12 @@ pub fn check_visibility_cpu_culling(
 
         let view_mask = maybe_view_mask.unwrap_or_default();
 
-        visible_aabb_query.par_iter_mut().for_each_init(
+        // bevy-render-targets patch: tasks of at least `PARALLEL_CULLED_ROWS` rows (see
+        // `SERIAL_BELOW`). What each row is tested against is as it was.
+        visible_aabb_query
+            .par_iter_mut()
+            .batching_strategy(BatchingStrategy::new().min_batch_size(PARALLEL_CULLED_ROWS))
+            .for_each_init(
             || thread_queues.borrow_local_mut(),
             |queue, query_item| {
                 let (
@@ -908,8 +961,19 @@ pub fn check_visibility_gpu_culling(
 fn mark_newly_hidden_entities_invisible(
     mut view_visibilities: Query<&mut ViewVisibility, Without<NoCpuCulling>>,
 ) {
+    // bevy-render-targets patch: see `SERIAL_BELOW`.
+    if few_rows(view_visibilities.iter().size_hint()) {
+        for mut view_visibility in &mut view_visibilities {
+            if view_visibility.as_ref().was_visible_now_hidden() {
+                *view_visibility = ViewVisibility::HIDDEN;
+            }
+        }
+        return;
+    }
+
     view_visibilities
         .par_iter_mut()
+        .batching_strategy(BatchingStrategy::new().min_batch_size(PARALLEL_ROWS))
         .for_each(|mut view_visibility| {
             if view_visibility.as_ref().was_visible_now_hidden() {
                 *view_visibility = ViewVisibility::HIDDEN;
