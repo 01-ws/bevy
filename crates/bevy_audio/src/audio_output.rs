@@ -283,6 +283,15 @@ pub(crate) fn play_queued_audio_system<Source: Asset + Decodable>(
 
 pub(crate) fn cleanup_finished_audio<T: Decodable + Asset>(
     mut commands: Commands,
+    // bevy-render-targets patch: the players to despawn when they have finished are found by
+    // a query of the system's, kept from frame to frame. `Commands::despawn_all_where` stood
+    // here: a command queued every frame, for every kind of audio source, that built its query
+    // anew when applied (every archetype of the world matched again) to find, on all but a
+    // few frames, nothing to despawn.
+    query_despawn: Query<
+        (Entity, AnyOf<(&AudioSink, &SpatialAudioSink)>),
+        (With<PlaybackDespawnMarker>, With<AudioPlayer<T>>),
+    >,
     query_nonspatial_remove: Query<
         (Entity, &AudioSink),
         (With<PlaybackRemoveMarker>, With<AudioPlayer<T>>),
@@ -292,13 +301,13 @@ pub(crate) fn cleanup_finished_audio<T: Decodable + Asset>(
         (With<PlaybackRemoveMarker>, With<AudioPlayer<T>>),
     >,
 ) {
-    commands.despawn_all_where::<
-        AnyOf<(&AudioSink, &SpatialAudioSink)>,
-        (With<PlaybackDespawnMarker>, With<AudioPlayer<T>>)
-    >(
-        |(sink, spatial)|
-            sink.is_some_and(AudioSinkPlayback::empty) || spatial.is_some_and(AudioSinkPlayback::empty)
-    );
+    for (entity, (sink, spatial)) in &query_despawn {
+        if sink.is_some_and(AudioSinkPlayback::empty)
+            || spatial.is_some_and(AudioSinkPlayback::empty)
+        {
+            commands.entity(entity).try_despawn();
+        }
+    }
 
     for (entity, sink) in &query_nonspatial_remove {
         if sink.sink.empty() {
