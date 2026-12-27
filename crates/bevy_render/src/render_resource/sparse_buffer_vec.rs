@@ -551,6 +551,24 @@ where
         self.note_changed_index(index);
     }
 
+    /// bevy-render-targets patch: [`Self::set`], unless the element already
+    /// holds these bytes, in which case it is left clean.
+    ///
+    /// An element that is set is uploaded, whatever it was set to: its dirty
+    /// bit asks for a sparse update, which is three buffer writes, a bind
+    /// group and a dispatch for the buffer that frame. This is for a caller
+    /// that sets an element each time anything about its owner changed, and
+    /// whose value mostly did not; it needs no `PartialEq` of `T`, as
+    /// [`Self::set_if_changed`] does.
+    ///
+    /// Like [`Self::set`], this is thread-safe, doesn't require `&mut self`,
+    /// and panics if the index isn't in range.
+    pub fn set_if_bytes_changed(&self, index: u32, value: T) {
+        if bytemuck::bytes_of(&self.get(index)) != bytemuck::bytes_of(&value) {
+            self.set(index, value);
+        }
+    }
+
     /// Adds a new value and returns its index.
     pub fn push(&mut self, value: T) -> u32 {
         let index = self.values.len() as u32;

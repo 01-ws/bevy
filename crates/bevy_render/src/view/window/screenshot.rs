@@ -252,8 +252,10 @@ pub fn save_to_disk(path: impl AsRef<Path>) -> impl FnMut(On<ScreenshotCaptured>
     }
 }
 
-fn clear_screenshots(mut commands: Commands) {
-    commands.despawn_all::<With<Captured>>();
+fn clear_screenshots(mut commands: Commands, captured: Query<Entity, With<Captured>>) {
+    for entity in &captured {
+        commands.entity(entity).despawn();
+    }
 }
 
 pub fn trigger_screenshots(
@@ -265,6 +267,16 @@ pub fn trigger_screenshots(
         commands.entity(entity).insert(Captured);
         commands.trigger(ScreenshotCaptured { image, entity });
     }
+}
+
+/// bevy-render-targets patch: whether [`extract_screenshots`] has anything to
+/// do: an entity of the main world asking for a screenshot that is not being
+/// taken yet, or the targets of the frame before still to be cleared.
+fn screenshots_asked_for(
+    asked: crate::Extract<Query<(), (With<Screenshot>, Without<Capturing>)>>,
+    targets: Res<RenderScreenshotTargets>,
+) -> bool {
+    !asked.is_empty() || !targets.is_empty()
 }
 
 fn extract_screenshots(
@@ -322,7 +334,8 @@ fn extract_screenshots(
 fn prepare_screenshots(
     targets: Res<RenderScreenshotTargets>,
     mut prepared: ResMut<RenderScreenshotsPrepared>,
-    window_surfaces: Query<(MainEntity, &SurfaceData)>,
+    // bevy-render-targets patch: every window, not only those with a surface of Bevy's.
+    windows: Query<(MainEntity, &ExtractedWindow, Option<&SurfaceData>)>,
     render_device: Res<RenderDevice>,
     screenshot_pipeline: Res<ScreenshotToScreenPipeline>,
     pipeline_cache: Res<PipelineCache>,
@@ -336,18 +349,39 @@ fn prepare_screenshots(
         match target {
             NormalizedRenderTarget::Window(window) => {
                 let window = window.entity();
-                let Some((_, surface_data)) = window_surfaces.iter().find(|(e, _)| *e == window)
+                let Some((_, extracted, surface_data)) =
+                    windows.iter().find(|(e, ..)| *e == window)
                 else {
                     warn!("Unknown window for screenshot, skipping: {}", window);
                     continue;
                 };
-                let view_format = surface_data
-                    .texture_view_format
-                    .unwrap_or(surface_data.configuration.format);
-                let size = Extent3d {
-                    width: surface_data.configuration.width,
-                    height: surface_data.configuration.height,
-                    ..default()
+                let (view_format, size) = match surface_data {
+                    Some(surface_data) => (
+                        surface_data
+                            .texture_view_format
+                            .unwrap_or(surface_data.configuration.format),
+                        Extent3d {
+                            width: surface_data.configuration.width,
+                            height: surface_data.configuration.height,
+                            ..default()
+                        },
+                    ),
+                    // bevy-render-targets patch: a window presented by something else (frame generation in
+                    // `bevy_upscalers`) has no surface here, only the view it names.
+                    None => {
+                        let Some(format) = extracted.swap_chain_texture_view_format else {
+                            warn!("Window for screenshot has no view, skipping: {}", window);
+                            continue;
+                        };
+                        (
+                            format,
+                            Extent3d {
+                                width: extracted.physical_width,
+                                height: extracted.physical_height,
+                                ..default()
+                            },
+                        )
+                    }
                 };
                 let (texture_view, state) = prepare_screenshot_state(
                     size,
@@ -488,7 +522,16 @@ impl Plugin for ScreenshotPlugin {
             .init_resource::<RenderScreenshotsPrepared>()
             .init_gpu_resource::<SpecializedRenderPipelines<ScreenshotToScreenPipeline>>()
             .add_systems(RenderStartup, init_screenshot_to_screen_pipeline)
-            .add_systems(ExtractSchedule, extract_screenshots.ambiguous_with_all())
+            // bevy-render-targets patch: `extract_screenshots` takes the main
+            // world whole, so nothing else of the extraction runs beside it;
+            // it is run only when a screenshot is asked for or one is to be
+            // forgotten.
+            .add_systems(
+                ExtractSchedule,
+                extract_screenshots
+                    .run_if(screenshots_asked_for)
+                    .ambiguous_with_all(),
+            )
             .add_systems(
                 Render,
                 prepare_screenshots
@@ -554,6 +597,11 @@ impl SpecializedRenderPipeline for ScreenshotToScreenPipeline {
 
 pub(crate) type SubmitScreenshotCommandsState<'w, 's> =
     Query<'w, 's, (MainEntity, &'s ExtractedWindow)>;
+
+/// Returns `true` if a screenshot is pending this frame.
+pub(crate) fn has_screenshot_targets(world: &World) -> bool {
+    !world.resource::<RenderScreenshotTargets>().is_empty()
+}
 
 pub(crate) fn submit_screenshot_commands(
     world: &World,

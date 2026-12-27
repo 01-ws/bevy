@@ -63,7 +63,15 @@ impl Plugin for GpuReadbackPlugin {
                 .init_resource::<GpuReadbackBufferPool>()
                 .init_resource::<GpuReadbacks>()
                 .insert_resource(GpuReadbackMaxUnusedFrames(self.max_unused_frames))
-                .add_systems(ExtractSchedule, sync_readbacks.ambiguous_with_all())
+                // bevy-render-targets patch: `sync_readbacks` takes the main
+                // world whole, so nothing else of the extraction runs beside
+                // it; it is run only while a readback or a pooled buffer exists.
+                .add_systems(
+                    ExtractSchedule,
+                    sync_readbacks
+                        .run_if(readbacks_or_buffers_exist)
+                        .ambiguous_with_all(),
+                )
                 .add_systems(
                     Render,
                     (
@@ -272,6 +280,19 @@ struct GpuReadback {
     pub tx: Sender<(Entity, Buffer, Vec<u8>)>,
 }
 
+/// bevy-render-targets patch: whether [`sync_readbacks`] has anything to do: a
+/// readback whose buffer is being mapped, or a buffer in the pool to age.
+fn readbacks_or_buffers_exist(
+    readbacks: Res<GpuReadbacks>,
+    buffer_pool: Res<GpuReadbackBufferPool>,
+) -> bool {
+    !readbacks.mapped.is_empty()
+        || buffer_pool
+            .buffers
+            .values()
+            .any(|buffers| !buffers.is_empty())
+}
+
 fn sync_readbacks(
     mut main_world: ResMut<MainWorld>,
     mut buffer_pool: ResMut<GpuReadbackBufferPool>,
@@ -362,6 +383,11 @@ fn prepare_buffers(
             }
         }
     }
+}
+
+/// Returns `true` if a readback was requested this frame.
+pub(crate) fn has_requested_readbacks(world: &World) -> bool {
+    !world.resource::<GpuReadbacks>().requested.is_empty()
 }
 
 pub(crate) fn submit_readback_commands(world: &World, command_encoder: &mut CommandEncoder) {

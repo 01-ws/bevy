@@ -9,6 +9,8 @@ mod buffer_vec;
 mod gpu_array_buffer;
 mod pipeline;
 mod pipeline_cache;
+// bevy-render-targets patch: a shader's text in one order.
+mod shader_order;
 mod pipeline_specializer;
 mod sparse_buffer_vec;
 mod specializer;

@@ -31,6 +31,34 @@ pub const AUTO_BINDLESS_SLAB_RESOURCE_LIMIT: u32 = 64;
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub const AUTO_BINDLESS_SLAB_RESOURCE_LIMIT: u32 = 2048;
 
+/// bevy-render-targets patch: the slab size `BindlessSlabResourceLimit::Auto` resolves to
+/// on the current device. See `patches/README.md`.
+///
+/// A bindless material needs `(textures + samplers) * limit` sampler slots
+/// in one shader stage (the `AsBindGroup` derive counts both), and the derive
+/// turns bindless off when the device has fewer. D3D12's shader-visible
+/// sampler heap holds 2048, and `StandardMaterial` counts up to 30 with all
+/// of Bevy's texture features, so upstream's 2048 turned bindless off on every
+/// DX12 device. [`RenderDevice::new`](crate::renderer::RenderDevice::new)
+/// sets this to the largest power of two that leaves room for 32 such
+/// bindings, capped at [`AUTO_BINDLESS_SLAB_RESOURCE_LIMIT`]: 64 on DX12 and
+/// unchanged on Vulkan.
+pub fn auto_bindless_slab_resource_limit() -> u32 {
+    AUTO_LIMIT.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+static AUTO_LIMIT: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(AUTO_BINDLESS_SLAB_RESOURCE_LIMIT);
+
+/// Fits [`auto_bindless_slab_resource_limit`] to a device that can bind
+/// `max_sampler_array_elements` samplers per shader stage.
+pub(crate) fn fit_auto_bindless_slab_resource_limit(max_sampler_array_elements: u32) -> u32 {
+    let room = (max_sampler_array_elements / 32).max(1);
+    let fitted = (1u32 << (31 - room.leading_zeros())).min(AUTO_BINDLESS_SLAB_RESOURCE_LIMIT);
+    AUTO_LIMIT.store(fitted, core::sync::atomic::Ordering::Relaxed);
+    fitted
+}
+
 /// The binding numbers for the built-in binding arrays of each bindless
 /// resource type.
 ///
@@ -306,7 +334,7 @@ impl BindlessSlabResourceLimit {
     /// Determines the actual bindless slab resource limit on this platform.
     pub fn resolve(&self) -> u32 {
         match *self {
-            BindlessSlabResourceLimit::Auto => AUTO_BINDLESS_SLAB_RESOURCE_LIMIT,
+            BindlessSlabResourceLimit::Auto => auto_bindless_slab_resource_limit(),
             BindlessSlabResourceLimit::Custom(limit) => limit,
         }
     }

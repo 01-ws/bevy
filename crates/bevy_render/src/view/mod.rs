@@ -912,6 +912,29 @@ impl ViewTarget {
         }
     }
 
+    /// bevy-render-targets patch: the multisampled picture is resolved once.
+    /// The attachment of a pass that leaves the resolve to whatever reads
+    /// the resolved picture next (`ColorAttachment::get_attachment_resolved_later`).
+    pub fn get_color_attachment_resolved_later(&self) -> RenderPassColorAttachment<'_> {
+        if self.main_texture.load(Ordering::SeqCst) == 0 {
+            self.main_textures.a.get_attachment_resolved_later()
+        } else {
+            self.main_textures.b.get_attachment_resolved_later()
+        }
+    }
+
+    /// bevy-render-targets patch: the multisampled picture is resolved once.
+    /// The attachment to begin and end a pass with before the resolved
+    /// picture is read, where a pass has left its resolve
+    /// (`ColorAttachment::take_unresolved_attachment`).
+    pub fn take_unresolved_color_attachment(&self) -> Option<RenderPassColorAttachment<'_>> {
+        if self.main_texture.load(Ordering::SeqCst) == 0 {
+            self.main_textures.a.take_unresolved_attachment()
+        } else {
+            self.main_textures.b.take_unresolved_attachment()
+        }
+    }
+
     /// Retrieve this target's "unsampled" main texture's color attachment.
     pub fn get_unsampled_color_attachment(&self) -> RenderPassColorAttachment<'_> {
         if self.main_texture.load(Ordering::SeqCst) == 0 {

@@ -617,7 +617,9 @@ pub fn extract_cameras(
                 })
                 .unwrap_or(TextureFormat::Rgba8UnormSrgb);
             let target_format = if hdr {
-                TextureFormat::Rgba16Float
+                // bevy-render-targets patch: scene colour in 32 bits, where
+                // asked for and where the device can draw into it.
+                hdr_scene_colour()
             } else if compositing_space.is_some_and(|s| *s == CompositingSpace::Srgb) {
                 TextureFormat::Rgba8Unorm
             } else {
@@ -1222,5 +1224,32 @@ mod tests {
         assert_eq!(index(lower), 0);
         assert_eq!(index(upper), 1);
         assert_eq!(index(solo), 0);
+    }
+}
+
+/// bevy-render-targets patch: whether a view with high dynamic range keeps
+/// its picture in 32 bits a pixel (`Rg11b10Ufloat`) and not in 64
+/// (`Rgba16Float`).
+///
+/// Half of what every pass, clear, resolve and copy of the picture moves
+/// through the card's memory, and four times that under MSAA 4x. For it the
+/// picture has no alpha (a view composited over another by its alpha needs
+/// the 64) and its channels step by a 64th and a 32nd where 64 bits step by
+/// a 1024th. `false` is upstream's format. Read each frame: a view changes
+/// format the frame after this changes.
+pub static HDR_SCENE_COLOUR_IN_32_BITS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Whether the device can draw into, blend into and resolve `Rg11b10Ufloat`
+/// (`Features::RG11B10UFLOAT_RENDERABLE`); set when a device is made.
+pub(crate) static RG11B10_IS_RENDERABLE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+fn hdr_scene_colour() -> TextureFormat {
+    use core::sync::atomic::Ordering::Relaxed;
+    if HDR_SCENE_COLOUR_IN_32_BITS.load(Relaxed) && RG11B10_IS_RENDERABLE.load(Relaxed) {
+        TextureFormat::Rg11b10Ufloat
+    } else {
+        TextureFormat::Rgba16Float
     }
 }

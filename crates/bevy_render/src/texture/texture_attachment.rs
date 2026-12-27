@@ -16,7 +16,25 @@ pub struct ColorAttachment {
     pub previous_frame_texture: Option<CachedTexture>,
     clear_color: Option<WgpuColor>,
     is_first_call: Arc<AtomicBool>,
+    /// bevy-render-targets patch: the multisampled picture is resolved once.
+    /// A pass has drawn into the multisampled texture and left the resolve
+    /// to a later one.
+    unresolved: Arc<AtomicBool>,
 }
+
+/// bevy-render-targets patch: the multisampled picture is resolved once.
+///
+/// Upstream resolves a multisampled view's picture at the end of every pass
+/// that draws into it: the opaque pass, the sky, each step of the
+/// transmissive pass and the transparent pass, four times a frame and more,
+/// where only what reads the resolved picture needs it. A pass that takes
+/// its attachment by `get_attachment_resolved_later` draws and leaves the
+/// resolve; whatever reads the resolved picture next resolves it first
+/// (`take_unresolved_attachment`), and so does the end of the main pass.
+/// Any pass that takes the attachment as before resolves as before, and
+/// resolves what was left with it. `false` here resolves at every pass as
+/// upstream does, for one run measured both ways.
+pub static MULTISAMPLED_PICTURE_IS_RESOLVED_ONCE: AtomicBool = AtomicBool::new(true);
 
 impl ColorAttachment {
     pub fn new(
@@ -31,6 +49,7 @@ impl ColorAttachment {
             previous_frame_texture,
             clear_color,
             is_first_call: Arc::new(AtomicBool::new(true)),
+            unresolved: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -41,6 +60,9 @@ impl ColorAttachment {
     pub fn get_attachment(&self) -> RenderPassColorAttachment<'_> {
         if let Some(resolve_target) = self.resolve_target.as_ref() {
             let first_call = self.is_first_call.fetch_and(false, Ordering::SeqCst);
+            // bevy-render-targets patch: the multisampled picture is resolved
+            // once. This pass resolves, and what was left with it.
+            self.unresolved.store(false, Ordering::SeqCst);
 
             RenderPassColorAttachment {
                 view: &resolve_target.default_view,
@@ -57,6 +79,48 @@ impl ColorAttachment {
         } else {
             self.get_unsampled_attachment()
         }
+    }
+
+    /// bevy-render-targets patch: the multisampled picture is resolved once.
+    ///
+    /// The attachment of a pass that draws into a multisampled picture and
+    /// leaves the resolve to whatever reads the resolved picture next, which
+    /// has to take `take_unresolved_attachment` first. As `get_attachment`
+    /// where the picture is not multisampled.
+    pub fn get_attachment_resolved_later(&self) -> RenderPassColorAttachment<'_> {
+        let Some(multisampled) = self
+            .resolve_target
+            .as_ref()
+            .filter(|_| MULTISAMPLED_PICTURE_IS_RESOLVED_ONCE.load(Ordering::Relaxed))
+        else {
+            return self.get_attachment();
+        };
+        let first_call = self.is_first_call.fetch_and(false, Ordering::SeqCst);
+        self.unresolved.store(true, Ordering::SeqCst);
+
+        RenderPassColorAttachment {
+            view: &multisampled.default_view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: Operations {
+                load: match (self.clear_color, first_call) {
+                    (Some(clear_color), true) => LoadOp::Clear(clear_color),
+                    (None, _) | (Some(_), false) => LoadOp::Load,
+                },
+                store: StoreOp::Store,
+            },
+        }
+    }
+
+    /// bevy-render-targets patch: the multisampled picture is resolved once.
+    ///
+    /// The attachment that resolves, where a pass has drawn since the last
+    /// resolve: a pass begun with it and ended with nothing drawn brings the
+    /// resolved picture up to date. `None` where it already is.
+    pub fn take_unresolved_attachment(&self) -> Option<RenderPassColorAttachment<'_>> {
+        self.unresolved
+            .swap(false, Ordering::SeqCst)
+            .then(|| self.get_attachment())
     }
 
     /// Get this texture view as an attachment, without the resolve target. The attachment will be cleared with

@@ -25,7 +25,10 @@ use bevy_shader::{
 use bevy_tasks::Task;
 use bevy_utils::default;
 use core::{future::Future, mem};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex, PoisonError, TryLockError,
+};
 use wgpu::{PipelineCompilationOptions, VertexBufferLayout as RawVertexBufferLayout};
 
 /// A pipeline defining the data layout and shader logic for a specific GPU task.
@@ -142,7 +145,11 @@ fn load_module(
         ShaderCacheSource::SpirV(_) => {
             unimplemented!("Enable feature \"shader_format_spirv\" to use SPIR-V shaders")
         }
-        ShaderCacheSource::Wgsl(src) => ShaderSource::Wgsl(Cow::Owned(src)),
+        // bevy-render-targets patch: the same shader is the same bytes in
+        // every run, so that a driver finds what it compiled of it before.
+        ShaderCacheSource::Wgsl(src) => {
+            ShaderSource::Wgsl(Cow::Owned(shader_order::in_one_order(src)))
+        }
     };
     let module_descriptor = ShaderModuleDescriptor {
         label: None,
@@ -203,6 +210,50 @@ impl BindGroupLayoutCache {
     }
 }
 
+/// A shader that came or went in the main world, on its way to the shader
+/// cache (mythics_patches).
+enum ShaderChange {
+    Set(AssetId<Shader>, Shader),
+    Removed(AssetId<Shader>),
+}
+
+/// Shader changes that wait for the shader cache (mythics_patches). A pipeline
+/// being created on a task holds the cache for as long as its shaders take
+/// to be put together and made into modules, hundreds of milliseconds; the
+/// extraction waited for it with the main world stopped (0.45 to 1.15 s in
+/// one frame as a scene was opened, 25 December 2026, CHALLENGES.md B66).
+/// The changes are kept here in their order instead, and go to the cache in
+/// the frame where it is free, and from a thread of their own where it is
+/// not.
+#[derive(Default)]
+struct WaitingShaders {
+    changes: Mutex<Vec<ShaderChange>>,
+    /// The pipelines a hand-over off the frame put back in the queue.
+    requeued: Mutex<Vec<CachedPipelineId>>,
+    /// A thread is waiting for the cache to hand the changes over.
+    handing: AtomicBool,
+}
+
+impl WaitingShaders {
+    /// Hands the waiting changes to `shader_cache`, in their order: called
+    /// with the cache held, so two hand-overs cannot cross. Returns the
+    /// pipelines to queue again.
+    fn hand_over(
+        &self,
+        shader_cache: &mut ShaderCache<WgpuShaderModule, RenderDevice>,
+    ) -> Vec<CachedPipelineId> {
+        let changes = mem::take(&mut *self.changes.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut pipelines_to_queue = Vec::new();
+        for change in changes {
+            pipelines_to_queue.extend(match change {
+                ShaderChange::Set(id, shader) => shader_cache.set_shader(id, shader),
+                ShaderChange::Removed(id) => shader_cache.remove(id),
+            });
+        }
+        pipelines_to_queue
+    }
+}
+
 /// Cache for render and compute pipelines.
 ///
 /// The cache stores existing render and compute pipelines allocated on the GPU, as well as
@@ -220,6 +271,8 @@ pub struct PipelineCache {
     layout_cache: Arc<Mutex<LayoutCache>>,
     bindgroup_layout_cache: Arc<Mutex<BindGroupLayoutCache>>,
     shader_cache: Arc<Mutex<ShaderCache<WgpuShaderModule, RenderDevice>>>,
+    /// Shader changes not yet in the shader cache (mythics_patches).
+    waiting_shaders: Arc<WaitingShaders>,
     device: RenderDevice,
     pipelines: Vec<CachedPipeline>,
     waiting_pipelines: HashSet<CachedPipelineId>,
@@ -275,6 +328,7 @@ impl PipelineCache {
 
         Self {
             shader_cache: Arc::new(Mutex::new(ShaderCache::new(device.clone(), load_module))),
+            waiting_shaders: default(),
             device,
             layout_cache: default(),
             bindgroup_layout_cache: default(),
@@ -516,7 +570,9 @@ impl PipelineCache {
     /// Inserts a [`Shader`] into this cache with the provided [`AssetId`].
     pub fn set_shader(&mut self, id: AssetId<Shader>, shader: Shader) {
         let mut shader_cache = self.shader_cache.lock().unwrap();
-        let pipelines_to_queue = shader_cache.set_shader(id, shader);
+        // The changes that wait go first: they are older (mythics_patches).
+        let mut pipelines_to_queue = self.waiting_shaders.hand_over(&mut shader_cache);
+        pipelines_to_queue.extend(shader_cache.set_shader(id, shader));
         for cached_pipeline in pipelines_to_queue {
             self.pipelines[cached_pipeline].state = CachedPipelineState::Queued;
             self.waiting_pipelines.insert(cached_pipeline);
@@ -526,7 +582,59 @@ impl PipelineCache {
     /// Removes a [`Shader`] from this cache if it exists.
     pub fn remove_shader(&mut self, shader: AssetId<Shader>) {
         let mut shader_cache = self.shader_cache.lock().unwrap();
-        let pipelines_to_queue = shader_cache.remove(shader);
+        let mut pipelines_to_queue = self.waiting_shaders.hand_over(&mut shader_cache);
+        pipelines_to_queue.extend(shader_cache.remove(shader));
+        for cached_pipeline in pipelines_to_queue {
+            self.pipelines[cached_pipeline].state = CachedPipelineState::Queued;
+            self.waiting_pipelines.insert(cached_pipeline);
+        }
+    }
+
+    /// Hands the shader changes that wait to the shader cache without
+    /// waiting for it (mythics_patches): now where the cache is free, and from a
+    /// thread of their own where a pipeline being created holds it. A
+    /// pipeline that asks for a shader not handed over yet is told it is not
+    /// loaded, and is tried again each frame, as for any shader still
+    /// loading.
+    fn hand_shaders(&mut self) {
+        let waiting = self.waiting_shaders.clone();
+        let mut pipelines_to_queue =
+            mem::take(&mut *waiting.requeued.lock().unwrap_or_else(PoisonError::into_inner));
+        let none = waiting.changes.lock().unwrap_or_else(PoisonError::into_inner).is_empty();
+        if !none {
+            match self.shader_cache.try_lock() {
+                Ok(mut shader_cache) => {
+                    pipelines_to_queue.extend(waiting.hand_over(&mut shader_cache));
+                }
+                Err(TryLockError::Poisoned(poisoned)) => {
+                    pipelines_to_queue.extend(waiting.hand_over(&mut poisoned.into_inner()));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    if !waiting.handing.swap(true, Ordering::AcqRel) {
+                        let shader_cache = self.shader_cache.clone();
+                        let handed = waiting.clone();
+                        let spawned = std::thread::Builder::new()
+                            .name("Shaders to the cache".into())
+                            .spawn(move || {
+                                let mut shader_cache =
+                                    shader_cache.lock().unwrap_or_else(PoisonError::into_inner);
+                                let pipelines_to_queue = handed.hand_over(&mut shader_cache);
+                                drop(shader_cache);
+                                handed
+                                    .requeued
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .extend(pipelines_to_queue);
+                                handed.handing.store(false, Ordering::Release);
+                            });
+                        if spawned.is_err() {
+                            // Tried again the next frame.
+                            waiting.handing.store(false, Ordering::Release);
+                        }
+                    }
+                }
+            }
+        }
         for cached_pipeline in pipelines_to_queue {
             self.pipelines[cached_pipeline].state = CachedPipelineState::Queued;
             self.waiting_pipelines.insert(cached_pipeline);
@@ -550,6 +658,9 @@ impl PipelineCache {
             })
             .collect::<SmallVec<[_; BIND_GROUP_LAYOUTS_INLINE_CAPACITY]>>();
 
+        // bevy-render-targets patch: the driver's cache of compiled
+        // pipelines, where the application keeps one (mythics_patches).
+        let driver_pipelines = mythics_patches::driver_pipelines();
         create_pipeline_task(
             async move {
                 let mut shader_cache = shader_cache.lock().unwrap();
@@ -644,7 +755,9 @@ impl PipelineCache {
                             },
                         },
                     ),
-                    cache: None,
+                    cache: driver_pipelines
+                        .as_deref()
+                        .and_then(|cache| cache.downcast_ref::<wgpu::PipelineCache>()),
                 };
 
                 Ok(Pipeline::RenderPipeline(
@@ -672,6 +785,9 @@ impl PipelineCache {
             })
             .collect::<SmallVec<[_; BIND_GROUP_LAYOUTS_INLINE_CAPACITY]>>();
 
+        // bevy-render-targets patch: the driver's cache of compiled
+        // pipelines, where the application keeps one (mythics_patches).
+        let driver_pipelines = mythics_patches::driver_pipelines();
         create_pipeline_task(
             async move {
                 let mut shader_cache = shader_cache.lock().unwrap();
@@ -706,7 +822,9 @@ impl PipelineCache {
                         zero_initialize_workgroup_memory: descriptor
                             .zero_initialize_workgroup_memory,
                     },
-                    cache: None,
+                    cache: driver_pipelines
+                        .as_deref()
+                        .and_then(|cache| cache.downcast_ref::<wgpu::PipelineCache>()),
                 };
 
                 Ok(Pipeline::ComputePipeline(
@@ -734,6 +852,9 @@ impl PipelineCache {
             })
             .collect::<SmallVec<[_; BIND_GROUP_LAYOUTS_INLINE_CAPACITY]>>();
 
+        // bevy-render-targets patch: the driver's cache of compiled
+        // pipelines, where the application keeps one (mythics_patches).
+        let driver_pipelines = mythics_patches::driver_pipelines();
         create_pipeline_task(
             async move {
                 let mut shader_cache = shader_cache.lock().unwrap();
@@ -844,7 +965,9 @@ impl PipelineCache {
                             },
                         },
                     ),
-                    cache: None,
+                    cache: driver_pipelines
+                        .as_deref()
+                        .and_then(|cache| cache.downcast_ref::<wgpu::PipelineCache>()),
                 };
 
                 Ok(Pipeline::MeshPipeline(
@@ -861,6 +984,9 @@ impl PipelineCache {
     ///
     /// [`RenderSystems::Render`]: crate::RenderSystems::Render
     pub fn process_queue(&mut self) {
+        // Shaders that waited for the shader cache, and the pipelines they
+        // put back in the queue (mythics_patches).
+        self.hand_shaders();
         let mut waiting_pipelines = mem::take(&mut self.waiting_pipelines);
         let mut pipelines = mem::take(&mut self.pipelines);
 
@@ -963,13 +1089,18 @@ impl PipelineCache {
             return;
         }
 
+        // The extraction does not wait for the shader cache, which a
+        // pipeline being created may hold for long: the changes are kept in
+        // their order and handed over without waiting (mythics_patches; it was
+        // `cache.set_shader` and `cache.remove_shader` here, under upstream's
+        // own note that this should not block).
+        let mut changes = Vec::new();
         for event in events.read() {
             #[expect(
                 clippy::match_same_arms,
                 reason = "LoadedWithDependencies is marked as a TODO, so it's likely this will no longer lint soon."
             )]
             match event {
-                // PERF: Instead of blocking waiting for the shader cache lock, try again next frame if the lock is currently held
                 AssetEvent::Added { id } | AssetEvent::Modified { id } => {
                     if let Some(shader) = shaders.get(*id) {
                         let mut shader = shader.clone();
@@ -977,16 +1108,25 @@ impl PipelineCache {
                             .shader_defs
                             .splice(0..0, cache.global_shader_defs.iter().cloned());
 
-                        cache.set_shader(*id, shader);
+                        changes.push(ShaderChange::Set(*id, shader));
                     }
                 }
-                AssetEvent::Removed { id } => cache.remove_shader(*id),
+                AssetEvent::Removed { id } => changes.push(ShaderChange::Removed(*id)),
                 AssetEvent::Unused { .. } => {}
                 AssetEvent::LoadedWithDependencies { .. } => {
                     // TODO: handle this
                 }
             }
         }
+        if !changes.is_empty() {
+            cache
+                .waiting_shaders
+                .changes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(changes);
+        }
+        cache.hand_shaders();
     }
 }
 

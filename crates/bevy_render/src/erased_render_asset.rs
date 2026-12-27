@@ -1,11 +1,12 @@
 use crate::{
-    render_resource::AsBindGroupError, ExtractSchedule, MainWorld, Render, RenderApp,
+    render_resource::AsBindGroupError, Extract, ExtractSchedule, MainWorld, Render, RenderApp,
     RenderStartup, RenderSystems, Res,
 };
 use bevy_app::{App, Plugin, SubApp};
 use bevy_asset::RenderAssetUsages;
 use bevy_asset::{Asset, AssetEvent, AssetId, Assets, UntypedAssetId};
 use bevy_ecs::{
+    message::Messages,
     prelude::{Commands, IntoScheduleConfigs, Local, MessageReader, ResMut, Resource},
     schedule::{ScheduleConfigs, SystemSet},
     system::{ScheduleSystem, StaticSystemParam, SystemParam, SystemParamItem, SystemState},
@@ -133,7 +134,12 @@ impl<A: ErasedRenderAsset, AFTER: ErasedRenderAssetDependency + 'static> Plugin
                 )
                 .add_systems(
                     ExtractSchedule,
-                    extract_erased_render_asset::<A>.in_set(AssetExtractionSystems),
+                    extract_erased_render_asset::<A>
+                        .in_set(AssetExtractionSystems)
+                        // bevy-render-targets patch: as `extract_render_asset`
+                        // (render_asset.rs). There is one of these for every
+                        // type of material.
+                        .run_if(erased_render_asset_extraction_due::<A>),
                 );
             AFTER::register_system(
                 render_app,
@@ -273,6 +279,24 @@ fn collect_erased_render_assets_to_reextract<A: ErasedRenderAsset>(
     if !ids.is_empty() {
         commands.insert_resource(ErasedRenderAssetsToReExtract::<A> { ids });
     }
+}
+
+/// bevy-render-targets patch: whether [`extract_erased_render_asset`] has
+/// anything to do: asset events of the type in the main world's buffers, what
+/// was extracted the frame before not yet cleared, or assets to extract again
+/// after a device recovery. See `render_asset_extraction_due` (render_asset.rs).
+pub(crate) fn erased_render_asset_extraction_due<A: ErasedRenderAsset>(
+    events: Extract<Option<Res<Messages<AssetEvent<A::SourceAsset>>>>>,
+    extracted_assets: Res<ExtractedAssets<A>>,
+    to_reextract: Option<Res<ErasedRenderAssetsToReExtract<A>>>,
+) -> bool {
+    // No messages of the type in the main world: leave it to the system.
+    events.as_ref().is_none_or(|events| !events.is_empty())
+        || !extracted_assets.extracted.is_empty()
+        || !extracted_assets.removed.is_empty()
+        || !extracted_assets.modified.is_empty()
+        || !extracted_assets.added.is_empty()
+        || to_reextract.is_some_and(|to_reextract| !to_reextract.ids.is_empty())
 }
 
 /// Extracts all created or modified assets of the corresponding [`ErasedRenderAsset::SourceAsset`] type

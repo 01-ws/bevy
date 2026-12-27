@@ -45,6 +45,10 @@ pub struct RawBufferVec<T: NoUninit> {
     buffer_usage: BufferUsages,
     label: Option<String>,
     changed: bool,
+    /// bevy-render-targets patch: whether the values have changed since they were last written
+    /// to the GPU, for [`RawBufferVec::write_buffer_if_changed`]. Every way of changing them
+    /// sets it, [`RawBufferVec::values_mut`] included, whether or not it is then used to.
+    unwritten: bool,
 }
 
 impl<T: NoUninit> RawBufferVec<T> {
@@ -58,6 +62,7 @@ impl<T: NoUninit> RawBufferVec<T> {
             buffer_usage,
             label: None,
             changed: false,
+            unwritten: true,
         }
     }
 
@@ -96,11 +101,14 @@ impl<T: NoUninit> RawBufferVec<T> {
     /// Adds a new value and returns its index.
     pub fn push(&mut self, value: T) -> usize {
         let index = self.values.len();
+        self.unwritten = true;
         self.values.push(value);
         index
     }
 
     pub fn append(&mut self, other: &mut RawBufferVec<T>) {
+        self.unwritten = true;
+        other.unwritten = true;
         self.values.append(&mut other.values);
     }
 
@@ -113,6 +121,7 @@ impl<T: NoUninit> RawBufferVec<T> {
     ///
     /// The index must be less than [`RawBufferVec::len`].
     pub fn set(&mut self, index: u32, value: T) {
+        self.unwritten = true;
         self.values[index as usize] = value;
     }
 
@@ -181,6 +190,30 @@ impl<T: NoUninit> RawBufferVec<T> {
             let range = 0..self.item_size * self.values.len();
             let bytes: &[u8] = must_cast_slice(&self.values);
             queue.write_buffer(buffer, 0, &bytes[range]);
+            self.unwritten = false;
+        }
+    }
+
+    /// bevy-render-targets patch: [`RawBufferVec::write_buffer`], unless the GPU's buffer
+    /// already holds these values.
+    ///
+    /// A write is not free where nothing changed: `Queue::write_buffer` makes a staging buffer
+    /// and a copy for every call. The buffers of a retained batch set (one set of them for each
+    /// batch set of each phase of each view, shadow maps included) change only when a mesh
+    /// enters or leaves a bin, and upstream writes them all every frame: on Beach House about
+    /// 1,450 staging buffers a frame, and on DirectX 12, where making one is slowest, 16 ms of
+    /// a 40 ms frame (23 December 2026).
+    ///
+    /// The GPU's buffer holds these values when they were written to it whole and no way of
+    /// changing them has been used since. A new buffer (more values than it had room for, or a
+    /// new label) is always written.
+    pub fn write_buffer_if_changed(&mut self, device: &RenderDevice, queue: &RenderQueue) {
+        let same_buffer =
+            self.buffer.is_some() && self.values.len() <= self.capacity && !self.changed;
+        if self.unwritten || !same_buffer {
+            // Whatever was in an older buffer is not in a new one.
+            self.unwritten = true;
+            self.write_buffer(device, queue);
         }
     }
 
@@ -216,20 +249,24 @@ impl<T: NoUninit> RawBufferVec<T> {
 
     /// Reduces the length of the buffer.
     pub fn truncate(&mut self, len: usize) {
+        self.unwritten = true;
         self.values.truncate(len);
     }
 
     /// Removes all elements from the buffer.
     pub fn clear(&mut self) {
+        self.unwritten = true;
         self.values.clear();
     }
 
     /// Removes and returns the last element in the buffer.
     pub fn pop(&mut self) -> Option<T> {
+        self.unwritten = true;
         self.values.pop()
     }
 
     pub fn swap_remove(&mut self, index: usize) -> T {
+        self.unwritten = true;
         self.values.swap_remove(index)
     }
 
@@ -238,6 +275,7 @@ impl<T: NoUninit> RawBufferVec<T> {
     }
 
     pub fn values_mut(&mut self) -> &mut Vec<T> {
+        self.unwritten = true;
         &mut self.values
     }
 }
@@ -249,8 +287,10 @@ where
     pub fn grow_set(&mut self, index: u32, value: T) {
         self.values.reserve(index as usize + 1);
         while index as usize + 1 > self.len() {
+            self.unwritten = true;
             self.values.push(T::default());
         }
+        self.unwritten = true;
         self.values[index as usize] = value;
     }
 }
@@ -258,6 +298,7 @@ where
 impl<T: NoUninit> Extend<T> for RawBufferVec<T> {
     #[inline]
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        self.unwritten = true;
         self.values.extend(iter);
     }
 }

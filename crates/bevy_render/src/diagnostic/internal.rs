@@ -731,18 +731,44 @@ pub fn sync_diagnostics(mutex: Res<RenderDiagnosticsMutex>, mut store: ResMut<Di
 
     let time = Instant::now();
 
+    // bevy-render-targets patch: a span that ran more than once in the frame is one
+    // measurement, the sum, with how many times it ran beside it (`.../runs`).
+    //
+    // Every view runs the same passes under the same names: a frame of a camera, a mirror
+    // and twelve shadow maps has fourteen `early_mesh_preprocessing` spans and twelve
+    // `shared_shadow_pass` ones. Upstream adds each as a measurement of its own, so what is
+    // read back (an average, a smoothed value) is one view's share, and a frame whose
+    // passes add up to 12 ms can keep the GPU for 33.
+    let mut summed: Vec<(&DiagnosticPath, &'static str, f64, u32)> = Vec::new();
+    let mut places: bevy_platform::collections::HashMap<&DiagnosticPath, usize> =
+        bevy_platform::collections::HashMap::default();
     for diagnostic in &diagnostics.0 {
-        if store.get(&diagnostic.path).is_none() {
-            store.add(Diagnostic::new(diagnostic.path.clone()).with_suffix(diagnostic.suffix));
+        match places.get(&diagnostic.path) {
+            Some(&place) => {
+                summed[place].2 += diagnostic.value;
+                summed[place].3 += 1;
+            }
+            None => {
+                places.insert(&diagnostic.path, summed.len());
+                summed.push((&diagnostic.path, diagnostic.suffix, diagnostic.value, 1));
+            }
         }
+    }
 
+    let mut measure = |path: &DiagnosticPath, suffix: &'static str, value: f64| {
+        if store.get(path).is_none() {
+            store.add(Diagnostic::new(path.clone()).with_suffix(suffix));
+        }
         store
-            .get_mut(&diagnostic.path)
+            .get_mut(path)
             .unwrap()
-            .add_measurement(DiagnosticMeasurement {
-                time,
-                value: diagnostic.value,
-            });
+            .add_measurement(DiagnosticMeasurement { time, value });
+    };
+    for (path, suffix, value, runs) in summed {
+        measure(path, suffix, value);
+        if let Some(span) = path.as_str().strip_suffix("/elapsed_gpu") {
+            measure(&DiagnosticPath::new(format!("{span}/runs")), "", runs as f64);
+        }
     }
 }
 

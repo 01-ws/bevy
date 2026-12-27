@@ -24,10 +24,17 @@ use wgpu::CommandBuffer;
 #[derive(Default)]
 struct PendingCommandBuffersInner {
     commands: Vec<PendingCommandBuffer>,
+    /// Whether [`PendingCommandBuffers::finish`] has handed out command buffers since the last
+    /// [`PendingCommandBuffers::take_finished_any`].
+    finished_any: bool,
 }
 
 enum PendingCommandBuffer {
     Buffer(CommandBuffer),
+    /// bevy-render-targets patch: an encoder whose finishing was begun on the
+    /// pool when it joined the frame's list ([`FRAME_ENCODERS_ARE_FINISHED`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    Finishing(bevy_tasks::Task<CommandBuffer>),
     Encoder {
         encoder: CommandEncoder,
         #[cfg(feature = "trace")]
@@ -57,6 +64,15 @@ impl PendingCommandBuffers {
     }
 
     fn append(&mut self, commands: &mut Vec<PendingCommandBuffer>) {
+        // bevy-render-targets patch: an encoder is finished from the moment
+        // its system is done with it.
+        #[cfg(not(target_arch = "wasm32"))]
+        if FRAME_ENCODERS_ARE_FINISHED.load(core::sync::atomic::Ordering::Relaxed)
+            == ENCODERS_FINISHED_AS_THEY_CLOSE
+        {
+            self.0.commands.extend(commands.drain(..).map(begun));
+            return;
+        }
         self.0.commands.append(commands);
     }
 
@@ -64,17 +80,28 @@ impl PendingCommandBuffers {
         #[cfg(not(feature = "trace"))]
         let _ = name;
 
-        self.0.commands.push(PendingCommandBuffer::Encoder {
+        let command = PendingCommandBuffer::Encoder {
             encoder,
             #[cfg(feature = "trace")]
             name: name.into(),
-        });
+        };
+        // bevy-render-targets patch: as in `append`.
+        #[cfg(not(target_arch = "wasm32"))]
+        let command = if FRAME_ENCODERS_ARE_FINISHED.load(core::sync::atomic::Ordering::Relaxed)
+            == ENCODERS_FINISHED_AS_THEY_CLOSE
+        {
+            begun(command)
+        } else {
+            command
+        };
+        self.0.commands.push(command);
     }
 
     pub fn finish(&mut self) -> impl Iterator<Item = CommandBuffer> {
         #[cfg(feature = "trace")]
         let _finish_command_buffers_span = info_span!("finish_command_buffers").entered();
 
+        self.0.finished_any |= !self.0.commands.is_empty();
         let commands = self.0.commands.drain(..);
 
         #[cfg(target_arch = "wasm32")]
@@ -82,10 +109,37 @@ impl PendingCommandBuffers {
             finish_sequential(commands)
         }
 
+        // bevy-render-targets patch: when the frame's encoders are finished.
         #[cfg(not(target_arch = "wasm32"))]
         {
-            finish_parallel(commands)
+            // Every encoder's finishing begun already, or to be done in turn:
+            // each is waited for in its place, with no tasks made to wait.
+            let begun_or_in_turn = FRAME_ENCODERS_ARE_FINISHED
+                .load(core::sync::atomic::Ordering::Relaxed)
+                != ENCODERS_FINISHED_AT_THE_END
+                || commands
+                    .as_slice()
+                    .iter()
+                    .all(|command| !matches!(command, PendingCommandBuffer::Encoder { .. }));
+            if begun_or_in_turn {
+                commands
+                    .map(|command| match command {
+                        PendingCommandBuffer::Buffer(command_buffer) => command_buffer,
+                        PendingCommandBuffer::Encoder { encoder, .. } => encoder.finish(),
+                        PendingCommandBuffer::Finishing(task) => bevy_tasks::block_on(task),
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+            } else {
+                finish_parallel(commands).collect::<Vec<_>>().into_iter()
+            }
         }
+    }
+
+    /// Returns whether [`finish`](Self::finish) has handed out command buffers, which its caller
+    /// submits, since the last call of this method.
+    pub(crate) fn take_finished_any(&mut self) -> bool {
+        core::mem::take(&mut self.0.finished_any)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -94,6 +148,50 @@ impl PendingCommandBuffers {
 
     pub fn len(&self) -> usize {
         self.0.commands.len()
+    }
+}
+
+/// bevy-render-targets patch: when the frame's command encoders are finished.
+///
+/// `wgpu` writes a pass down for the driver when its encoder is finished, not
+/// when the pass is recorded, so finishing is where most of an encoder's cost
+/// is. Upstream keeps every encoder of the frame until the frame is handed to
+/// the card, then finishes each as a task of its own on the compute pool
+/// (`finish_parallel`) and waits for them all: some thirty tasks a frame under
+/// one encoder a render system, and the render thread stands still for as
+/// long as they take together.
+///
+/// [`ENCODERS_FINISHED_AS_THEY_CLOSE`] begins an encoder's task when its
+/// system is done with it, so the pool works on it while the render thread
+/// records the passes that follow, and the hand-over waits only for what is
+/// not done yet. The command buffers are submitted in the same order.
+/// [`ENCODERS_FINISHED_AT_THE_END`] is upstream; [`ENCODERS_FINISHED_IN_TURN`]
+/// finishes them one after another on the thread that hands the frame over,
+/// which a run uses to measure the three against each other.
+pub static FRAME_ENCODERS_ARE_FINISHED: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(ENCODERS_FINISHED_AS_THEY_CLOSE);
+
+/// As Bevy 0.20.1 comes: all at the hand-over, each a task on the pool.
+pub const ENCODERS_FINISHED_AT_THE_END: u8 = 0;
+/// One after another at the hand-over, on the thread that asks.
+pub const ENCODERS_FINISHED_IN_TURN: u8 = 1;
+/// Each from the moment its system is done with it, on the pool.
+pub const ENCODERS_FINISHED_AS_THEY_CLOSE: u8 = 2;
+
+/// `command` with its finishing begun on the pool, if it is an encoder.
+#[cfg(not(target_arch = "wasm32"))]
+fn begun(command: PendingCommandBuffer) -> PendingCommandBuffer {
+    match command {
+        PendingCommandBuffer::Encoder {
+            encoder,
+            #[cfg(feature = "trace")]
+            name,
+        } => PendingCommandBuffer::Finishing(ComputeTaskPool::get().spawn(async move {
+            #[cfg(feature = "trace")]
+            let _span = info_span!("finish_command_buffer", system = name.as_ref()).entered();
+            encoder.finish()
+        })),
+        other => other,
     }
 }
 
@@ -123,6 +221,10 @@ fn finish_parallel(
             match command {
                 PendingCommandBuffer::Buffer(command_buffer) => {
                     command_buffers.push((index, command_buffer));
+                }
+                // bevy-render-targets patch: begun earlier; waited for here.
+                PendingCommandBuffer::Finishing(task) => {
+                    scope.spawn(async move { (index, task.await) });
                 }
                 PendingCommandBuffer::Encoder {
                     encoder,

@@ -54,6 +54,28 @@ impl RenderAsset for GpuImage {
             .ok_or(AssetExtractionError::AlreadyExtracted)
     }
 
+    /// bevy-render-targets patch (patches/README.md, "an image changed
+    /// before it was sent"). An image changed in the main world while its
+    /// texels wait for their turn to be sent has none there any more (`take_gpu_data` took them the
+    /// first time, and with no texture made yet it cannot tell that from an
+    /// image that never had any). Prepared as it is, it would be a texture of
+    /// that size with nothing in it. The texels waiting are its own for as
+    /// long as its size and format are the same.
+    fn merge_waiting(newer: Self::SourceAsset, waiting: Self::SourceAsset) -> Self::SourceAsset {
+        if newer.data.is_none()
+            && waiting.data.is_some()
+            && newer.texture_descriptor == waiting.texture_descriptor
+        {
+            Image {
+                data: waiting.data,
+                data_order: waiting.data_order,
+                ..newer
+            }
+        } else {
+            newer
+        }
+    }
+
     #[inline]
     fn byte_len(image: &Self::SourceAsset) -> Option<usize> {
         image.data.as_ref().map(Vec::len)
@@ -210,5 +232,61 @@ impl GpuImage {
             .as_ref()
             .and_then(|view_desc| view_desc.format)
             .unwrap_or(self.texture_descriptor.format)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wgpu::TextureDimension;
+    use bevy_asset::RenderAssetUsages;
+
+    fn image(side: u32) -> Image {
+        Image::new(
+            Extent3d {
+                width: side,
+                height: side,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            vec![7; (side * side * 4) as usize],
+            TextureFormat::Rgba8Unorm,
+            RenderAssetUsages::RENDER_WORLD,
+        )
+    }
+
+    /// An image changed in the main world while its texels waited to be sent
+    /// was prepared from what was left there: a texture with nothing in it.
+    #[test]
+    fn an_image_extracted_again_keeps_the_texels_that_wait() {
+        let mut in_main_world = image(4);
+        let waiting = GpuImage::take_gpu_data(&mut in_main_world, None).unwrap();
+        assert!(waiting.data.is_some());
+        // Changed (a sampler, or nothing at all) before a texture was made:
+        // extracted again, with no texels left to take.
+        let newer = GpuImage::take_gpu_data(&mut in_main_world, None).unwrap();
+        assert!(newer.data.is_none());
+        let merged = GpuImage::merge_waiting(newer, waiting);
+        assert_eq!(merged.data.as_ref().map(Vec::len), Some(64));
+    }
+
+    #[test]
+    fn an_image_made_another_size_does_not_take_the_old_texels() {
+        let mut first = image(4);
+        let waiting = GpuImage::take_gpu_data(&mut first, None).unwrap();
+        let mut resized = image(8);
+        resized.data = None;
+        let merged = GpuImage::merge_waiting(resized, waiting);
+        assert!(merged.data.is_none());
+    }
+
+    #[test]
+    fn new_texels_are_not_replaced_by_the_ones_that_waited() {
+        let mut first = image(4);
+        let waiting = GpuImage::take_gpu_data(&mut first, None).unwrap();
+        let mut again = image(4);
+        again.data = Some(vec![9; 64]);
+        let merged = GpuImage::merge_waiting(again, waiting);
+        assert_eq!(merged.data.unwrap()[0], 9);
     }
 }

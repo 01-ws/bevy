@@ -2675,22 +2675,16 @@ pub fn prepare_indirect_parameters_build_jobs(
             .view_to_indirect_parameters_batch_ranges
             .iter()
         {
-            for indirect_parameters_range in indirect_parameters_ranges {
-                let uniform_offset = indirect_parameters_build_jobs.push(
-                    IndirectParametersBuildJob::new(indirect_parameters_range.clone()),
-                );
-                build_indirect_parameters_metadata
+            push_indirect_parameters_build_jobs(
+                indirect_parameters_ranges,
+                &mut indirect_parameters_build_jobs,
+                &mut build_indirect_parameters_metadata
                     .entry(*retained_view_entity)
                     .or_default()
                     .entry(*phase_type_id)
                     .or_default()
-                    .indexed
-                    .push(MeshClassBuildIndirectParametersMetadata {
-                        uniform_offset,
-                        batch_count: indirect_parameters_range.end
-                            - indirect_parameters_range.start,
-                    });
-            }
+                    .indexed,
+            );
         }
 
         // Prepare the non-indexed indirect parameters build jobs.
@@ -2699,23 +2693,69 @@ pub fn prepare_indirect_parameters_build_jobs(
             .view_to_indirect_parameters_batch_ranges
             .iter()
         {
-            for indirect_parameters_range in indirect_parameters_ranges {
-                let uniform_offset = indirect_parameters_build_jobs.push(
-                    IndirectParametersBuildJob::new(indirect_parameters_range.clone()),
-                );
-                build_indirect_parameters_metadata
+            push_indirect_parameters_build_jobs(
+                indirect_parameters_ranges,
+                &mut indirect_parameters_build_jobs,
+                &mut build_indirect_parameters_metadata
                     .entry(*retained_view_entity)
                     .or_default()
                     .entry(*phase_type_id)
                     .or_default()
-                    .non_indexed
-                    .push(MeshClassBuildIndirectParametersMetadata {
-                        uniform_offset,
-                        batch_count: indirect_parameters_range.end
-                            - indirect_parameters_range.start,
-                    });
-            }
+                    .non_indexed,
+            );
         }
+    }
+}
+
+/// bevy-render-targets patch: the build jobs of one view, one phase and one
+/// mesh class, with ranges that follow one another made one job.
+///
+/// Upstream makes a job of every range, and a range is made for every batch
+/// set: one for each batch of a sorted phase (a see-through mesh each), one
+/// for each mesh that cannot be batched. A job is 256 bytes of a uniform
+/// buffer written every frame, and in each indirect parameter building pass
+/// (early, late, main, and a shadow view's) a bind group set with its offset
+/// and a dispatch of one workgroup. The shader (`build_indirect_params.wesl`)
+/// handles each batch index of `first_batch_index..last_batch_index` on its
+/// own, so `a..b` followed by `b..c` is `a..c` and nothing else changes.
+///
+/// `BRT_INDIRECT_BUILD_JOBS=each` in the environment gives upstream's one job
+/// a range, to compare the two in one build.
+fn push_indirect_parameters_build_jobs(
+    indirect_parameters_ranges: &[Range<u32>],
+    indirect_parameters_build_jobs: &mut IndirectParametersBuildJobs,
+    metadata: &mut Vec<MeshClassBuildIndirectParametersMetadata>,
+) {
+    static EACH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let merge = !*EACH.get_or_init(|| {
+        std::env::var_os("BRT_INDIRECT_BUILD_JOBS").is_some_and(|value| value == "each")
+    });
+
+    let mut push = |range: Range<u32>| {
+        let batch_count = range.end - range.start;
+        let uniform_offset =
+            indirect_parameters_build_jobs.push(IndirectParametersBuildJob::new(range));
+        metadata.push(MeshClassBuildIndirectParametersMetadata {
+            uniform_offset,
+            batch_count,
+        });
+    };
+
+    let mut pending: Option<Range<u32>> = None;
+    for range in indirect_parameters_ranges {
+        if merge
+            && let Some(pending_range) = pending.as_mut()
+            && pending_range.end == range.start
+        {
+            pending_range.end = range.end;
+            continue;
+        }
+        if let Some(pending_range) = pending.replace(range.clone()) {
+            push(pending_range);
+        }
+    }
+    if let Some(pending_range) = pending {
+        push(pending_range);
     }
 }
 
@@ -2729,6 +2769,12 @@ pub fn write_batched_instance_buffers<GFBD>(
     mut sparse_buffer_update_jobs: ResMut<SparseBufferUpdateJobs>,
     mut sparse_buffer_update_bind_groups: ResMut<SparseBufferUpdateBindGroups>,
     sparse_buffer_update_pipelines: Res<SparseBufferUpdatePipelines>,
+    // bevy-render-targets patch: what the two buffers of scene unpacking
+    // metadata were last written with (see `write_buffer_if_contents_changed`).
+    mut written_scene_unpacking_metadata: bevy_ecs::system::Local<(
+        WrittenBufferContents,
+        WrittenBufferContents,
+    )>,
 ) where
     GFBD: GetFullBatchData,
 {
@@ -2743,6 +2789,61 @@ pub fn write_batched_instance_buffers<GFBD>(
 
     let bin_unpacking_buffers = &mut *bin_unpacking_buffers;
 
+    // bevy-render-targets patch: a scene of few mesh instances has these
+    // buffers written one after another on this thread (see
+    // `buffer_writes_are_inline`). Upstream makes a task of each: two, one a
+    // phase, one for each view of each phase, and two more, which the task
+    // pool is then waited on for, whatever there is to write.
+    if buffer_writes_are_inline(current_input_buffer.buffer.len() as usize) {
+        current_input_buffer
+            .buffer
+            .write_buffers(render_device, render_queue);
+        previous_input_buffer.write_buffer(render_device, render_queue);
+
+        for phase_instance_buffers in phase_instance_buffers.values_mut() {
+            let UntypedPhaseBatchedInstanceBuffers {
+                ref mut data_buffer,
+                ref mut work_item_buffers,
+                ref mut late_indexed_indirect_parameters_buffer,
+                ref mut late_non_indexed_indirect_parameters_buffer,
+            } = *phase_instance_buffers;
+
+            data_buffer.write_buffer(render_device);
+            late_indexed_indirect_parameters_buffer.write_buffer(render_device, render_queue);
+            late_non_indexed_indirect_parameters_buffer.write_buffer(render_device, render_queue);
+
+            for phase_work_item_buffers in work_item_buffers.values_mut() {
+                match *phase_work_item_buffers {
+                    PreprocessWorkItemBuffers::Direct(ref mut buffer_vec) => {
+                        buffer_vec.write_buffer(render_device, render_queue);
+                    }
+                    PreprocessWorkItemBuffers::Indirect {
+                        ref mut indexed,
+                        ref mut non_indexed,
+                        ref mut gpu_occlusion_culling,
+                    } => {
+                        indexed.write_buffer(render_device, render_queue);
+                        non_indexed.write_buffer(render_device, render_queue);
+
+                        if let Some(GpuOcclusionCullingWorkItemBuffers {
+                            ref mut late_indexed,
+                            ref mut late_non_indexed,
+                            late_indirect_parameters_indexed_offset: _,
+                            late_indirect_parameters_non_indexed_offset: _,
+                        }) = *gpu_occlusion_culling
+                        {
+                            if !late_indexed.is_empty() {
+                                late_indexed.write_buffer(render_device);
+                            }
+                            if !late_non_indexed.is_empty() {
+                                late_non_indexed.write_buffer(render_device);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
     ComputeTaskPool::get().scope(|scope| {
         scope.spawn(async {
             #[cfg(feature = "trace")]
@@ -2809,18 +2910,27 @@ pub fn write_batched_instance_buffers<GFBD>(
                 });
             }
         }
-
-        scope.spawn(async {
-            bin_unpacking_buffers
-                .bin_unpacking_metadata
-                .write_buffer(render_device, render_queue);
-        });
-        scope.spawn(async {
-            bin_unpacking_buffers
-                .uniform_allocation_metadata
-                .write_buffer(render_device, render_queue);
-        });
     });
+    }
+
+    // bevy-render-targets patch: the scene unpacking metadata is one uniform
+    // of 256 bytes for each batch set, made anew every frame and the same as
+    // the frame before unless a batch set came, went or changed size. Written
+    // here and not as two tasks, and only when it differs.
+    let (written_bin_unpacking_metadata, written_uniform_allocation_metadata) =
+        &mut *written_scene_unpacking_metadata;
+    write_buffer_if_contents_changed(
+        &mut bin_unpacking_buffers.bin_unpacking_metadata,
+        written_bin_unpacking_metadata,
+        render_device,
+        render_queue,
+    );
+    write_buffer_if_contents_changed(
+        &mut bin_unpacking_buffers.uniform_allocation_metadata,
+        written_uniform_allocation_metadata,
+        render_device,
+        render_queue,
+    );
 
     // Create the resources necessary to perform sparse uploads of the current
     // input buffer if necessary.
@@ -2943,15 +3053,19 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
             };
 
             // Write the various buffers to the GPU.
+            //
+            // bevy-render-targets patch: those whose values the GPU already has are left alone
+            // (`RawBufferVec::write_buffer_if_changed`). A batch set's buffers change when a
+            // mesh enters or leaves one of its bins, not from frame to frame.
 
             batch_set
                 .gpu_buffers
                 .render_binned_mesh_instance_buffer
-                .write_buffer(&render_device, &render_queue);
+                .write_buffer_if_changed(&render_device, &render_queue);
             batch_set
                 .gpu_buffers
                 .bin_metadata_buffer
-                .write_buffer(&render_device, &render_queue);
+                .write_buffer_if_changed(&render_device, &render_queue);
             batch_set
                 .gpu_buffers
                 .fan_buffer
@@ -2959,7 +3073,7 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
             batch_set
                 .gpu_buffers
                 .bin_index_to_bin_metadata_index_buffer
-                .write_buffer(&render_device, &render_queue);
+                .write_buffer_if_changed(&render_device, &render_queue);
 
             let (
                 Some(render_bin_entry_buffer),
@@ -3066,6 +3180,10 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
 pub fn clear_scene_unpacking_buffers(mut scene_unpacking_buffers: ResMut<SceneUnpackingBuffers>) {
     scene_unpacking_buffers.bin_unpacking_metadata.clear();
     scene_unpacking_buffers.uniform_allocation_metadata.clear();
+    for buffers in scene_unpacking_buffers.view_phase_buffers.values_mut() {
+        buffers.indexed_unpacking_jobs.clear();
+        buffers.non_indexed_unpacking_jobs.clear();
+    }
 }
 
 /// CPU-side metadata needed to drive the uniform allocation and bin unpacking
@@ -3094,6 +3212,31 @@ pub fn clear_indirect_parameters_buffers(
     }
 }
 
+/// bevy-render-targets patch: whether a system's buffers are written on its own
+/// thread, one after another, and not as tasks of the compute task pool.
+///
+/// `element_count` is how much there is to write, in mesh instances or in
+/// batches. Under [`INLINE_BUFFER_WRITE_LIMIT`] of them the writes are a few
+/// short copies, and making, queueing and waiting for a task each costs more
+/// than they do: with no 3D camera and so nothing to write at all,
+/// `write_indirect_parameters_buffers` took 0.040 ms and
+/// `write_batched_instance_buffers` 0.026 ms (26 December 2026). Over it the
+/// tasks stay, for the scene whose instance buffer is megabytes.
+///
+/// `BRT_BUFFER_WRITES=tasks` in the environment gives upstream's tasks at any
+/// size, to compare in one build.
+fn buffer_writes_are_inline(element_count: usize) -> bool {
+    static TASKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    element_count <= INLINE_BUFFER_WRITE_LIMIT
+        && !*TASKS.get_or_init(|| {
+            std::env::var_os("BRT_BUFFER_WRITES").is_some_and(|value| value == "tasks")
+        })
+}
+
+/// bevy-render-targets patch: the most mesh instances, or batches, whose
+/// buffers [`buffer_writes_are_inline`] has written without tasks.
+const INLINE_BUFFER_WRITE_LIMIT: usize = 16384;
+
 pub fn write_indirect_parameters_buffers(
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
@@ -3101,6 +3244,32 @@ pub fn write_indirect_parameters_buffers(
 ) {
     let render_device = &*render_device;
     let render_queue = &*render_queue;
+
+    // bevy-render-targets patch: a scene of few batches has these buffers
+    // written one after another on this thread (see
+    // `buffer_writes_are_inline`). Upstream makes six tasks for every phase
+    // there is, 54 for the nine phases of a 3D scene, and waits on the task
+    // pool for them, though most find an empty buffer and return.
+    let batch_count: usize = indirect_parameters_buffers
+        .values()
+        .map(|buffers| buffers.batch_count(true) + buffers.batch_count(false))
+        .sum();
+    if buffer_writes_are_inline(batch_count) {
+        for phase_indirect_parameters_buffers in indirect_parameters_buffers.values_mut() {
+            let UntypedPhaseIndirectParametersBuffers {
+                ref mut indexed,
+                ref mut non_indexed,
+            } = *phase_indirect_parameters_buffers;
+            indexed.indirect_draw_parameters.write_buffer(render_device);
+            non_indexed.indirect_draw_parameters.write_buffer(render_device);
+            indexed.metadata.write_buffer(render_device, render_queue);
+            non_indexed.metadata.write_buffer(render_device, render_queue);
+            indexed.batch_sets.write_buffer(render_device, render_queue);
+            non_indexed.batch_sets.write_buffer(render_device, render_queue);
+        }
+        return;
+    }
+
     ComputeTaskPool::get().scope(|scope| {
         for phase_indirect_parameters_buffers in indirect_parameters_buffers.values_mut() {
             scope.spawn(async {
@@ -3163,10 +3332,73 @@ pub fn write_indirect_parameters_build_jobs(
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
     mut indirect_parameters_build_jobs: ResMut<IndirectParametersBuildJobs>,
+    // bevy-render-targets patch: what the buffer was last written with.
+    mut written: bevy_ecs::system::Local<WrittenBufferContents>,
 ) {
-    indirect_parameters_build_jobs
-        .buffer
-        .write_buffer(&render_device, &render_queue);
+    // bevy-render-targets patch: the jobs are made anew every frame and are
+    // the same as the frame before while the batches are.
+    write_buffer_if_contents_changed(
+        &mut indirect_parameters_build_jobs.buffer,
+        &mut written,
+        &render_device,
+        &render_queue,
+    );
+}
+
+/// bevy-render-targets patch: the bytes a buffer was last written with, and
+/// which buffer that was, kept by the system that writes it.
+#[derive(Default)]
+pub struct WrittenBufferContents {
+    bytes: Vec<u8>,
+    buffer: Option<crate::render_resource::BufferId>,
+}
+
+/// bevy-render-targets patch: [`RawBufferVec::write_buffer`], unless the GPU's
+/// buffer already begins with these bytes.
+///
+/// For a buffer that is cleared and filled again every frame with what it
+/// held the frame before. [`RawBufferVec::write_buffer_if_changed`] cannot
+/// tell that: clearing and pushing mark the values changed. Every write that
+/// reaches the queue makes a staging buffer and a copy, and here the price of
+/// knowing is a comparison of a few hundred bytes.
+///
+/// Only for a buffer the GPU does not write to (a uniform buffer): what a
+/// shader wrote is not in `written`. A buffer made anew (more values than it
+/// had room for) is always written.
+///
+/// `BRT_BUFFER_CONTENT_COMPARE=off` in the environment writes every frame, as
+/// upstream does, to compare in one build.
+fn write_buffer_if_contents_changed<T: bytemuck::NoUninit>(
+    values: &mut RawBufferVec<T>,
+    written: &mut WrittenBufferContents,
+    render_device: &RenderDevice,
+    render_queue: &RenderQueue,
+) {
+    if values.is_empty() {
+        // Nothing is written for no values, and the buffer keeps what it has.
+        return;
+    }
+
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let compare = !*OFF.get_or_init(|| {
+        std::env::var_os("BRT_BUFFER_CONTENT_COMPARE").is_some_and(|value| value == "off")
+    });
+
+    let bytes: &[u8] = bytemuck::must_cast_slice(values.values().as_slice());
+    let buffer = values.buffer().map(Buffer::id);
+    if compare
+        && buffer.is_some()
+        && buffer == written.buffer
+        && values.len() <= values.capacity()
+        && written.bytes.get(..bytes.len()) == Some(bytes)
+    {
+        return;
+    }
+
+    written.bytes.clear();
+    written.bytes.extend_from_slice(bytes);
+    values.write_buffer(render_device, render_queue);
+    written.buffer = values.buffer().map(Buffer::id);
 }
 
 #[cfg(test)]

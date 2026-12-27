@@ -112,6 +112,19 @@ pub(crate) enum RenderState {
 
 wgpu_wrapper!(struct WgpuError(wgpu::Error));
 
+/// bevy-render-targets patch: set when the device is lost, before anything else hears.
+static DEVICE_LOST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// bevy-render-targets patch: whether the renderer's device has been lost.
+///
+/// For code with no world to ask: a panic hook. Bevy unwraps what a lost device no
+/// longer gives (a buffer mapped at creation, for one), so a loss can end in a panic
+/// before [`RenderErrorHandler`] is asked, and this is how the hook can tell that panic
+/// from any other.
+pub fn device_lost() -> bool {
+    DEVICE_LOST.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Resource to allow polling wgpu error handlers.
 #[derive(Resource)]
 pub(crate) struct DeviceErrorHandler {
@@ -132,6 +145,7 @@ impl DeviceErrorHandler {
             // we log errors as soon as they are captured so they stay chronological in logs
             // and only keep the first error, as it often causes other errors downstream
             device.set_device_lost_callback(move |reason, str| {
+                DEVICE_LOST.store(true, core::sync::atomic::Ordering::Relaxed);
                 bevy_log::error!("Caught DeviceLost error: {reason:?} {str}");
                 assert!(device_lost.lock().unwrap().replace((reason, str)).is_none());
             });

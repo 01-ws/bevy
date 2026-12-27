@@ -232,6 +232,48 @@ pub struct SurfaceData {
     surface: WgpuSurface,
     configuration: SurfaceConfiguration,
     texture_view_format: Option<TextureFormat>,
+    /// bevy-render-targets patch: the surface was refused a swapchain when it
+    /// was last configured, and is to be made anew (see [`configure`]).
+    refused: bool,
+}
+
+/// bevy-render-targets patch: how long a window refused a swapchain is given
+/// a new surface each frame before the refusal is left to wgpu, as upstream
+/// leaves the first one.
+const REFUSED_SURFACE_PATIENCE: core::time::Duration = core::time::Duration::from_secs(5);
+
+/// bevy-render-targets patch: configures a surface and says whether it has a
+/// swapchain now.
+///
+/// Upstream configures and goes on to ask for a texture, and a surface that
+/// could not be configured panics there. A window can be refused a swapchain
+/// for a while and given one later: one switched to exclusive fullscreen
+/// before it had its first swapchain is refused by AMD's Vulkan driver and by
+/// DirectX 12 alike for as long as it stays exclusive, and is given one the
+/// frame it leaves that mode. The refusal is caught here when `patient`; the
+/// window then goes without a picture for the frame and `create_surfaces`
+/// asks again in the next.
+fn configure(
+    render_device: &RenderDevice,
+    surface: &wgpu::Surface,
+    configuration: &SurfaceConfiguration,
+    patient: bool,
+) -> bool {
+    if cfg!(target_arch = "wasm32") || !patient {
+        render_device.configure_surface(surface, configuration);
+        return true;
+    }
+    let scope = render_device
+        .wgpu_device()
+        .push_error_scope(wgpu::ErrorFilter::Validation);
+    render_device.configure_surface(surface, configuration);
+    match bevy_tasks::block_on(scope.pop()) {
+        None => true,
+        Some(error) => {
+            debug!("A surface was refused a swapchain: {error}");
+            false
+        }
+    }
 }
 
 /// (re)configures window surfaces, and obtains a swapchain texture for rendering.
@@ -256,7 +298,7 @@ pub struct SurfaceData {
 ///   [`Backends::GL`](crate::settings::Backends::GL) with the `gles` feature enabled if your
 ///   GPU/drivers support `OpenGL 4.3` / `OpenGL ES 3.0` or later.
 pub fn prepare_windows(
-    mut windows: Query<(MainEntity, &mut ExtractedWindow, Option<&SurfaceData>)>,
+    mut windows: Query<(MainEntity, &mut ExtractedWindow, Option<&mut SurfaceData>)>,
     render_device: Res<RenderDevice>,
     sorted_cameras: Res<crate::camera::SortedCameras>,
     #[cfg(target_os = "linux")] render_instance: Res<RenderInstance>,
@@ -277,9 +319,14 @@ pub fn prepare_windows(
             continue;
         }
 
-        let Some(surface_data) = maybe_surface_data else {
+        let Some(mut surface_data) = maybe_surface_data else {
             continue;
         };
+        // bevy-render-targets patch: a surface without a swapchain has no
+        // texture to give; `create_surfaces` replaces it.
+        if surface_data.refused {
+            continue;
+        }
 
         // We didn't present the previous frame, so we can keep using our existing swapchain texture.
         if window.has_swapchain_texture() && !window.size_changed && !window.present_mode_changed {
@@ -325,7 +372,10 @@ pub fn prepare_windows(
                 );
             }
             wgpu::CurrentSurfaceTexture::Outdated => {
-                render_device.configure_surface(surface, &surface_data.configuration);
+                if !configure(&render_device, surface, &surface_data.configuration, true) {
+                    surface_data.refused = true;
+                    continue;
+                }
                 let frame = match surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(surface_texture)
                     | wgpu::CurrentSurfaceTexture::Suboptimal(surface_texture) => surface_texture,
@@ -349,9 +399,15 @@ pub fn prepare_windows(
     }
 }
 
-pub fn need_surface_configuration(windows: Query<(&ExtractedWindow, Has<SurfaceData>)>) -> bool {
-    for (window, has_surface_data) in &windows {
-        if !has_surface_data || window.size_changed || window.present_mode_changed {
+pub fn need_surface_configuration(
+    windows: Query<(&ExtractedWindow, Option<&SurfaceData>)>,
+) -> bool {
+    for (window, surface_data) in &windows {
+        // bevy-render-targets patch: a surface refused its swapchain is to be replaced.
+        if surface_data.is_none_or(|data| data.refused)
+            || window.size_changed
+            || window.present_mode_changed
+        {
             return true;
         }
     }
@@ -379,8 +435,23 @@ pub fn create_surfaces(
     render_instance: Res<RenderInstance>,
     render_adapter: Res<RenderAdapter>,
     render_device: Res<RenderDevice>,
+    // bevy-render-targets patch: the windows without a swapchain, and since when.
+    mut refused: Local<bevy_ecs::entity::EntityHashMap<bevy_platform::time::Instant>>,
 ) {
+    refused.retain(|entity, _| windows.contains(*entity));
     for (entity, mut window, handle, mut maybe_surface_data) in &mut windows {
+        // bevy-render-targets patch: a surface refused a swapchain is dropped
+        // here and the window given a new one in the next frame, which is
+        // configured when the window can have a swapchain again (see
+        // `configure`).
+        if maybe_surface_data.as_ref().is_some_and(|data| data.refused) {
+            commands.entity(entity).remove::<SurfaceData>();
+            if !refused.contains_key(&entity) {
+                warn!("The window's surface was refused a swapchain: it is made anew each frame until it has one");
+                refused.insert(entity, bevy_platform::time::Instant::now());
+            }
+            continue;
+        }
         let Some(data) = maybe_surface_data.as_mut() else {
             let surface_target = SurfaceTargetUnsafe::RawHandle {
                 raw_display_handle: Some(handle.get_display_handle()),
@@ -440,12 +511,28 @@ pub fn create_surfaces(
                 color_space: wgpu::SurfaceColorSpace::Auto,
             };
 
-            render_device.configure_surface(&surface, &configuration);
+            // bevy-render-targets patch: see `configure`.
+            let since = refused.get(&entity).copied();
+            let patient = since.is_none_or(|since| since.elapsed() < REFUSED_SURFACE_PATIENCE);
+            if !configure(&render_device, &surface, &configuration, patient) {
+                if since.is_none() {
+                    warn!("The window was refused a swapchain: its surface is made anew each frame until it has one");
+                    refused.insert(entity, bevy_platform::time::Instant::now());
+                }
+                continue;
+            }
+            if let Some(since) = refused.remove(&entity) {
+                info!(
+                    "The window has its swapchain, {:.0} ms after it was first refused",
+                    since.elapsed().as_secs_f32() * 1000.0
+                );
+            }
 
             commands.entity(entity).insert(SurfaceData {
                 surface: WgpuSurface::new(surface),
                 configuration,
                 texture_view_format,
+                refused: false,
             });
             continue;
         };
@@ -464,7 +551,9 @@ pub fn create_surfaces(
             data.configuration.height = window.physical_height;
             let caps = data.surface.get_capabilities(&render_adapter);
             data.configuration.present_mode = present_mode(&window, &caps);
-            render_device.configure_surface(&data.surface, &data.configuration);
+            if !configure(&render_device, &data.surface, &data.configuration, true) {
+                data.refused = true;
+            }
         }
     }
 }

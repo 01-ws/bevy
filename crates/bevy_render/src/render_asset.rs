@@ -5,6 +5,7 @@ use crate::{
 use bevy_app::{App, Plugin, SubApp};
 use bevy_asset::{Asset, AssetEvent, AssetId, Assets, RenderAssetUsages};
 use bevy_ecs::{
+    message::Messages,
     prelude::{Commands, IntoScheduleConfigs, Local, MessageReader, ResMut, Resource},
     schedule::{ScheduleConfigs, SystemSet},
     system::{ScheduleSystem, StaticSystemParam, SystemParam, SystemParamItem, SystemState},
@@ -103,6 +104,24 @@ pub trait RenderAsset: Send + Sync + 'static + Sized {
     ) -> Result<Self::SourceAsset, AssetExtractionError> {
         Err(AssetExtractionError::NoExtractionImplementation)
     }
+
+    /// bevy-render-targets patch (patches/README.md, "an image changed
+    /// before it was sent"). The asset to prepare when it is extracted again
+    /// while an earlier extraction of it still waits to be prepared (for its
+    /// turn under
+    /// [`RenderAssetBytesPerFrame`], or because it asked to be tried again).
+    ///
+    /// The default takes the newer and drops the one waiting. An asset whose
+    /// heavy data is moved out of the main world by
+    /// [`RenderAsset::take_gpu_data`] must not: the one waiting holds that
+    /// data, and the newer one was made from what was left behind.
+    #[inline]
+    fn merge_waiting(
+        newer: Self::SourceAsset,
+        _waiting: Self::SourceAsset,
+    ) -> Self::SourceAsset {
+        newer
+    }
 }
 
 /// This plugin extracts the changed assets from the "app world" into the "render world"
@@ -143,7 +162,14 @@ impl<A: RenderAsset, AFTER: RenderAssetDependency + 'static> Plugin
                 .add_systems(RenderStartup, collect_render_assets_to_reextract::<A>)
                 .add_systems(
                     ExtractSchedule,
-                    extract_render_asset::<A>.in_set(AssetExtractionSystems),
+                    extract_render_asset::<A>
+                        .in_set(AssetExtractionSystems)
+                        // bevy-render-targets patch: the system takes the main
+                        // world whole (`ResMut<MainWorld>`), so it runs with
+                        // nothing else of the extraction beside it, and there
+                        // is one of it for every kind of asset. It is run only
+                        // when there is something for it to do.
+                        .run_if(render_asset_extraction_due::<A>),
                 );
             AFTER::register_system(
                 render_app,
@@ -288,6 +314,30 @@ fn collect_render_assets_to_reextract<A: RenderAsset>(
     }
 }
 
+/// bevy-render-targets patch: whether [`extract_render_asset`] has anything to do.
+///
+/// It has when the main world holds asset events of the type (any still in the
+/// two buffers, read or not: a superset of the ones the system has not read),
+/// when what it extracted the frame before has not been cleared yet, or when
+/// assets are to be extracted again after a device recovery. In any other
+/// frame the system would clear four empty collections and read no event, and
+/// the executor would still have given it a turn alone, as it does each system
+/// that takes the main world whole. This check only reads, and the executor
+/// answers it itself, without a task.
+pub(crate) fn render_asset_extraction_due<A: RenderAsset>(
+    events: Extract<Option<Res<Messages<AssetEvent<A::SourceAsset>>>>>,
+    extracted_assets: Res<ExtractedAssets<A>>,
+    to_reextract: Option<Res<RenderAssetsToReExtract<A>>>,
+) -> bool {
+    // No messages of the type in the main world: leave it to the system.
+    events.as_ref().is_none_or(|events| !events.is_empty())
+        || !extracted_assets.extracted.is_empty()
+        || !extracted_assets.removed.is_empty()
+        || !extracted_assets.modified.is_empty()
+        || !extracted_assets.added.is_empty()
+        || to_reextract.is_some_and(|to_reextract| !to_reextract.ids.is_empty())
+}
+
 /// Extracts all created or modified assets of the corresponding [`RenderAsset::SourceAsset`] type
 /// into the "render world", including any assets invalidated by device recovery.
 pub(crate) fn extract_render_asset<A: RenderAsset>(
@@ -402,8 +452,24 @@ pub fn prepare_assets<A: RenderAsset>(
     let mut param = param.into_inner();
     let queued_assets = core::mem::take(&mut prepare_next_frame.assets);
     for (id, extracted_asset) in queued_assets {
-        if extracted_assets.removed.contains(&id) || extracted_assets.added.contains(&id) {
-            // skip previous frame's assets that have been removed or updated
+        if extracted_assets.removed.contains(&id) {
+            // skip previous frame's assets that have been removed
+            continue;
+        }
+        if extracted_assets.added.contains(&id) {
+            // bevy-render-targets patch: extracted again while it waited.
+            // The newer one is prepared below, with what the asset says is
+            // to be kept of this one (it was dropped whole).
+            if let Some(at) = extracted_assets
+                .extracted
+                .iter()
+                .position(|(newer, _)| *newer == id)
+            {
+                let (_, newer) = extracted_assets.extracted.swap_remove(at);
+                extracted_assets
+                    .extracted
+                    .push((id, A::merge_waiting(newer, extracted_asset)));
+            }
             continue;
         }
 
