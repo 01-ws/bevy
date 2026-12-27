@@ -15,7 +15,9 @@ use bevy_camera::{
     },
     Camera, Camera3d, CameraUpdateSystems, RenderTarget, ShadowLodOrigin,
 };
-use bevy_ecs::{entity::EntityHashSet, prelude::*, system::QueryLens};
+use bevy_ecs::{
+    batching::BatchingStrategy, entity::EntityHashSet, prelude::*, system::QueryLens,
+};
 #[cfg(feature = "bevy_gizmos")]
 use bevy_gizmos::frustum::FrustumGizmoSystems;
 use bevy_log::warn_once;
@@ -24,7 +26,7 @@ use bevy_mesh::Mesh3d;
 use bevy_reflect::prelude::*;
 use bevy_transform::{components::GlobalTransform, TransformSystems};
 use bevy_utils::Parallel;
-use core::{any::TypeId, mem, ops::DerefMut};
+use core::any::TypeId;
 use smallvec::{smallvec, SmallVec};
 
 pub mod cluster;
@@ -165,6 +167,8 @@ pub struct LightPlugin;
 impl Plugin for LightPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<GlobalAmbientLight>()
+            // bevy-render-targets patch: see `DirectionalLightVisibleMeshes`.
+            .init_resource::<DirectionalLightVisibleMeshes>()
             .init_resource::<DirectionalLightShadowMap>()
             .init_resource::<PointLightShadowMap>()
             .init_asset::<ScatteringMedium>()
@@ -215,7 +219,14 @@ impl Plugin for LightPlugin {
                         .after(TransformSystems::Propagate)
                         .after(SimulationLightSystems::AssignLightsToClusters),
                     (
-                        check_dir_light_mesh_visibility,
+                        // bevy-render-targets patch: the meshes the suns see are marked by a
+                        // system that follows, not by a command (see
+                        // `DirectionalLightVisibleMeshes`).
+                        (
+                            check_dir_light_mesh_visibility,
+                            mark_dir_light_meshes_visible,
+                        )
+                            .chain(),
                         check_point_light_mesh_visibility,
                     )
                         .in_set(SimulationLightSystems::CheckLightVisibility)
@@ -334,13 +345,50 @@ pub enum SimulationLightSystems {
     CheckLightVisibility,
 }
 
+// bevy-render-targets patch: the fewest rows a task of a light's pass over the meshes is
+// given. Cut as Bevy cuts it (the largest table's rows over the threads of the pool), a
+// world of some thousands of meshes in many tables made fifty to a hundred tasks of a few
+// dozen rows for each light and each view, and handing them out cost more than the tests.
+const PARALLEL_CULLED_ROWS: usize = 1024;
+
+/// The meshes the directional lights have found in their cascades this frame, for
+/// [`mark_dir_light_meshes_visible`] to mark as seen.
+///
+/// bevy-render-targets patch: [`check_dir_light_mesh_visibility`] used to hand these to a
+/// command, which built a query of every [`ViewVisibility`] in the world anew each frame
+/// (every archetype matched again, light or no light) and gave away the per-thread lists
+/// with it, to be allocated again the frame after. The lists are kept here and the marking
+/// is a system with a query of its own.
+#[derive(Resource, Default)]
+pub struct DirectionalLightVisibleMeshes(Parallel<Vec<Entity>>);
+
+/// Marks the meshes [`check_dir_light_mesh_visibility`] found as seen. It is a system apart
+/// so that the finding does not write [`ViewVisibility`] and can run beside
+/// [`check_point_light_mesh_visibility`].
+pub fn mark_dir_light_meshes_visible(
+    mut found: ResMut<DirectionalLightVisibleMeshes>,
+    mut view_visibilities: Query<&mut ViewVisibility>,
+) {
+    for entities in found.bypass_change_detection().0.iter_mut() {
+        if entities.is_empty() {
+            continue;
+        }
+        {
+            let mut iter = view_visibilities.iter_many_mut(entities.iter()).matched();
+            while let Some(mut view_visibility) = iter.fetch_next() {
+                view_visibility.set_visible();
+            }
+        }
+        entities.clear();
+    }
+}
+
 /// Updates the visibility for [`DirectionalLight`]s so that shadow map
 /// rendering can work.
 ///
 /// This only processes entities without [`NoCpuCulling`]. Entities with
 /// [`NoCpuCulling`] receive no view-specific processing in the main world.
 pub fn check_dir_light_mesh_visibility(
-    mut commands: Commands,
     mut directional_lights: Query<
         (
             &DirectionalLight,
@@ -369,10 +417,11 @@ pub fn check_dir_light_mesh_visibility(
         ),
     >,
     visible_entity_ranges: Option<Res<VisibleEntityRanges>>,
-    mut defer_visible_entities_queue: Local<Parallel<Vec<Entity>>>,
+    defer_visible_entities_queue: Res<DirectionalLightVisibleMeshes>,
     mut view_visible_entities_queue: Local<Parallel<Vec<Vec<Entity>>>>,
 ) {
     let visible_entity_ranges = visible_entity_ranges.as_deref();
+    let defer_visible_entities_queue = &defer_visible_entities_queue.0;
 
     for (directional_light, frusta, mut visible_entities, maybe_view_mask, light_view_visibility) in
         &mut directional_lights
@@ -413,7 +462,10 @@ pub fn check_dir_light_mesh_visibility(
                 thread_queue.resize(view_frusta.len(), Vec::default());
             }
 
-            visible_entity_query.par_iter().for_each_init(
+            visible_entity_query
+                .par_iter()
+                .batching_strategy(BatchingStrategy::new().min_batch_size(PARALLEL_CULLED_ROWS))
+                .for_each_init(
                 || {
                     let mut entities = view_visible_entities_queue.borrow_local_mut();
                     entities.resize(view_frusta.len(), Vec::default());
@@ -495,18 +547,8 @@ pub fn check_dir_light_mesh_visibility(
         }
     }
 
-    // Defer marking view visibility so this system can run in parallel with check_point_light_mesh_visibility
-    // TODO: use resource to avoid unnecessary memory alloc
-    let mut defer_queue = mem::take(defer_visible_entities_queue.deref_mut());
-    commands.queue(move |world: &mut World| {
-        let mut query = world.query::<&mut ViewVisibility>();
-        for entities in defer_queue.iter_mut() {
-            let mut iter = query.iter_many_mut(world, entities.iter()).matched();
-            while let Some(mut view_visibility) = iter.fetch_next() {
-                view_visibility.set_visible();
-            }
-        }
-    });
+    // Marking view visibility is left to `mark_dir_light_meshes_visible`, so this system can
+    // run in parallel with check_point_light_mesh_visibility.
 }
 
 /// Updates the visibility for [`PointLight`]s and [`SpotLight`]s so that shadow
@@ -558,11 +600,11 @@ pub fn check_point_light_mesh_visibility(
 ) {
     checked_lights.clear();
 
-    let shadow_lod_origin = get_shadow_lod_origin(
-        camera_query.transmute_lens_filtered(),
-        shadow_lod_origin_query.transmute_lens_filtered(),
-        point_and_spot_light_query.transmute_lens_filtered(),
-    );
+    // bevy-render-targets patch: where shadows' levels of detail are taken from is asked for
+    // when the first light that casts a shadow is met, not every frame: the asking makes
+    // three query lenses, each matched against every archetype of the world, and a frame in
+    // which no point or spot light casts a shadow has no use for the answer.
+    let mut shadow_lod_origin_found: Option<Option<Entity>> = None;
 
     let visible_entity_ranges = visible_entity_ranges.as_deref();
     for visible_lights in &visible_point_lights {
@@ -585,13 +627,26 @@ pub fn check_point_light_mesh_visibility(
                     continue;
                 }
 
+                let shadow_lod_origin = *shadow_lod_origin_found.get_or_insert_with(|| {
+                    get_shadow_lod_origin(
+                        camera_query.transmute_lens_filtered(),
+                        shadow_lod_origin_query.transmute_lens_filtered(),
+                        point_and_spot_light_query.transmute_lens_filtered(),
+                    )
+                });
+
                 let view_mask = maybe_view_mask.unwrap_or_default();
                 let light_sphere = Sphere {
                     center: Vec3A::from(transform.translation()),
                     radius: point_light.range,
                 };
 
-                visible_entity_query.par_iter_mut().for_each_init(
+                visible_entity_query
+                    .par_iter_mut()
+                    .batching_strategy(
+                        BatchingStrategy::new().min_batch_size(PARALLEL_CULLED_ROWS),
+                    )
+                    .for_each_init(
                     || cubemap_visible_entities_queue.borrow_local_mut(),
                     |cubemap_visible_entities_local_queue,
                      (
@@ -676,13 +731,26 @@ pub fn check_point_light_mesh_visibility(
                     continue;
                 }
 
+                let shadow_lod_origin = *shadow_lod_origin_found.get_or_insert_with(|| {
+                    get_shadow_lod_origin(
+                        camera_query.transmute_lens_filtered(),
+                        shadow_lod_origin_query.transmute_lens_filtered(),
+                        point_and_spot_light_query.transmute_lens_filtered(),
+                    )
+                });
+
                 let view_mask = maybe_view_mask.unwrap_or_default();
                 let light_sphere = Sphere {
                     center: Vec3A::from(transform.translation()),
                     radius: point_light.range,
                 };
 
-                visible_entity_query.par_iter_mut().for_each_init(
+                visible_entity_query
+                    .par_iter_mut()
+                    .batching_strategy(
+                        BatchingStrategy::new().min_batch_size(PARALLEL_CULLED_ROWS),
+                    )
+                    .for_each_init(
                     || spot_visible_entities_queue.borrow_local_mut(),
                     |spot_visible_entities_local_queue,
                      (
