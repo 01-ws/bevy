@@ -127,9 +127,55 @@ pub fn mark_dirty_trees(
     #[cfg(feature = "multi_threaded")] mut traversal_channels: Local<
         bevy_utils::BufferedChannel<Entity>,
     >,
+    // bevy-render-targets patch: the changed entities of a frame that has few of them.
+    #[cfg(feature = "multi_threaded")] mut few_changed: Local<alloc::vec::Vec<Entity>>,
 ) {
     if !static_optimizations.is_enabled() {
         return;
+    }
+
+    // bevy-render-targets patch: the workers below (one for every thread of the pool, two
+    // channels and a parallel scan) were started every frame, whatever had moved, and in a
+    // world where nothing or little moves starting them is all the system costs. The
+    // changed entities are looked for on this thread first; a frame with no more than
+    // `SERIAL_UP_TO` of them is marked here, as the workers would mark it (each changed
+    // entity and everything above it, up to an entity already marked this frame), and only a
+    // frame with more goes to the workers.
+    #[cfg(feature = "multi_threaded")]
+    {
+        const SERIAL_UP_TO: usize = 256;
+        // No hierarchy is this deep; a malformed one that goes round is left after this many.
+        const DEEPEST: usize = 1 << 16;
+
+        few_changed.clear();
+        let mut many = false;
+        for entity in &changed {
+            if few_changed.len() == SERIAL_UP_TO {
+                many = true;
+                break;
+            }
+            few_changed.push(entity);
+        }
+        if !many {
+            for entity in few_changed.drain(..).chain(orphaned.read()) {
+                let mut next = entity;
+                for _ in 0..DEEPEST {
+                    if let Ok(mut tree) = transforms.get_mut(next) {
+                        if tree.is_changed() && !tree.is_added() {
+                            // Marked already this frame, and so is everything above it.
+                            break;
+                        }
+                        tree.set_changed();
+                    }
+                    match parents.get(next) {
+                        Ok(child_of) => next = child_of.parent(),
+                        Err(_) => break,
+                    }
+                }
+            }
+            return;
+        }
+        few_changed.clear();
     }
 
     // Simple serial implementation that iterates changed entities and traverses the tree.
@@ -517,6 +563,40 @@ mod parallel {
         nodes: NodeQuery,
         static_optimizations: Res<StaticTransformOptimizations>,
     ) {
+        // bevy-render-targets patch: with few roots the seeding is done on this thread. Cut
+        // as Bevy cuts it, a parallel pass over some dozens of roots in several tables is a
+        // task for every root or two, and a root whose tree did not change is one test.
+        let few_roots = roots
+            .iter()
+            .size_hint()
+            .1
+            .is_some_and(|rows| rows < SERIAL_ROOTS_BELOW);
+        if few_roots {
+            let mut outbox = queue.local_queue.borrow_local_mut();
+            for (parent, transform, mut parent_transform, children, transform_tree) in &mut roots {
+                if static_optimizations.is_enabled() && !transform_tree.is_changed() {
+                    continue;
+                }
+
+                *parent_transform = GlobalTransform::from(*transform);
+
+                // SAFETY: as in the parallel pass below: the roots of the query are disjoint
+                // entities, and each is visited once.
+                #[expect(unsafe_code, reason = "Mutating disjoint entities in parallel")]
+                unsafe {
+                    propagate_descendants_unchecked(
+                        parent,
+                        parent_transform,
+                        children,
+                        &nodes,
+                        &mut outbox,
+                        &queue,
+                        &static_optimizations,
+                        1,
+                    );
+                }
+            }
+        } else {
         // Process roots in parallel, seeding the work queue
         roots.par_iter_mut().for_each_init(
             || queue.local_queue.borrow_local_mut(),
@@ -552,6 +632,7 @@ mod parallel {
                 }
             },
         );
+        }
         // Send all tasks in thread local outboxes *after* roots are processed to reduce the total
         // number of channel sends by avoiding sending partial batches.
         queue.send_batches();
@@ -568,30 +649,66 @@ mod parallel {
             }
         }
 
+        // bevy-render-targets patch: the work is begun on this thread alone. A frame in
+        // which a few small trees moved (some characters, some effects) is finished here,
+        // and no worker is started for it: a worker for every thread of the pool, each
+        // turning on the queue's lock until all are idle, cost more than such a frame's
+        // work. If `LOCAL_PARENTS` parents have been propagated and there is more, the rest
+        // goes to the workers as before.
+        if propagation_worker(
+            &queue,
+            &nodes,
+            &static_optimizations,
+            Some(LOCAL_PARENTS),
+        ) {
+            return;
+        }
+
         // Spawn workers on the task pool to recursively propagate the hierarchy in parallel.
         let task_pool = ComputeTaskPool::get_or_init(TaskPool::default);
         task_pool.scope(|s| {
             (1..task_pool.thread_num()) // First worker is run locally instead of the task pool.
                 .for_each(|_| {
-                    s.spawn(async { propagation_worker(&queue, &nodes, &static_optimizations) });
+                    s.spawn(async {
+                        propagation_worker(&queue, &nodes, &static_optimizations, None);
+                    });
                 });
-            propagation_worker(&queue, &nodes, &static_optimizations);
+            propagation_worker(&queue, &nodes, &static_optimizations, None);
         });
     }
 
+    /// bevy-render-targets patch: a pass over fewer roots than this is made on the thread that
+    /// runs the system.
+    const SERIAL_ROOTS_BELOW: usize = 1024;
+
+    /// bevy-render-targets patch: how many parents the thread that runs the system propagates
+    /// before the rest is shared with the pool.
+    const LOCAL_PARENTS: usize = 512;
+
     /// A parallel worker that will consume processed parent entities from the queue, and push
     /// children to the queue once it has propagated their [`GlobalTransform`].
+    ///
+    /// bevy-render-targets patch: with `parents` given, the worker stops once it has propagated
+    /// that many parents (it finishes the batch in hand) and returns `false` if it left work
+    /// in the queue; it returns `true` when it ended because all work was done. Only a
+    /// worker that runs alone may be given a number.
     #[inline]
     fn propagation_worker(
         queue: &WorkQueue,
         nodes: &NodeQuery,
         static_optimizations: &StaticTransformOptimizations,
-    ) {
+        mut parents: Option<usize>,
+    ) -> bool {
         #[cfg(feature = "trace")]
         let _span = tracing::info_span!("transform propagation worker").entered();
 
         let mut outbox = queue.local_queue.borrow_local_mut();
         loop {
+            if parents == Some(0) {
+                // What this worker still holds goes to the queue with the rest.
+                WorkQueue::send_batches_with(&queue.sender, &mut outbox);
+                return false;
+            }
             // Try to acquire a lock on the work queue in a tight loop. Profiling shows this is much
             // more efficient than relying on `.lock()`, which causes gaps to form between tasks.
             let Ok(rx) = queue.receiver.try_lock() else {
@@ -627,6 +744,10 @@ mod parallel {
             queue.busy_threads.fetch_add(1, Ordering::Relaxed);
             drop(rx); // Important: drop after atomic and before work starts.
 
+            if let Some(parents) = &mut parents {
+                *parents = parents.saturating_sub(tasks.len());
+            }
+
             for parent in tasks.drain(..) {
                 // SAFETY: each task pushed to the worker queue represents an unprocessed subtree of
                 // the hierarchy, guaranteeing unique access.
@@ -653,6 +774,7 @@ mod parallel {
             WorkQueue::send_batches_with(&queue.sender, &mut outbox);
             queue.busy_threads.fetch_add(-1, Ordering::Relaxed);
         }
+        true
     }
 
     /// Propagate transforms from `parent` to its `children`, pushing updated child entities to the
