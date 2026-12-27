@@ -867,6 +867,23 @@ impl GltfLoader {
                     warn!("Failed to generate skinned mesh bounds: {err}");
                 }
 
+                // bevy-render-targets patch: what the application does to a
+                // mesh as it is made, here on the loader's thread and before
+                // the mesh is an asset (mythics_patches::hand_mesh_made). It was
+                // only to be done in the main world once the mesh had
+                // arrived, with the frame waiting.
+                if let Some(made) = mythics_patches::mesh_made() {
+                    if let Some(made) = made.downcast_ref::<Box<
+                        dyn Fn(&mut Mesh, &AssetPath<'static>) + Send + Sync,
+                    >>() {
+                        let path = load_context
+                            .path()
+                            .clone()
+                            .with_label(primitive_label.to_string());
+                        made(&mut mesh, &path);
+                    }
+                }
+
                 let mesh_handle = load_context.add_labeled_asset(
                     primitive_label.to_string(),
                     mesh.compressed_mesh(
