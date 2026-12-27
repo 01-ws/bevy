@@ -137,15 +137,26 @@ pub fn bloom(
     let view_texture_unsampled = view_target.get_unsampled_color_attachment();
 
     // Create the first downsampling bind group (reads from main texture)
-    let downsampling_first_bind_group = ctx.render_device().create_bind_group(
-        "bloom_downsampling_first_bind_group",
-        &pipeline_cache.get_bind_group_layout(&downsampling_pipeline_res.bind_group_layout),
-        &BindGroupEntries::sequential((
-            view_texture,
-            &bind_groups.sampler,
-            uniforms_binding.clone(),
-        )),
-    );
+    // bevy-render-targets patch: bloom's views and first bind group are kept.
+    // The one made for this main texture when the bind groups were prepared,
+    // where there is one; upstream makes it here each frame.
+    let downsampling_first_bind_group = match bind_groups
+        .downsampling_first
+        .iter()
+        .flatten()
+        .find(|(main_texture, _)| *main_texture == view_texture.id())
+    {
+        Some((_, bind_group)) => bind_group.clone(),
+        None => ctx.render_device().create_bind_group(
+            "bloom_downsampling_first_bind_group",
+            &pipeline_cache.get_bind_group_layout(&downsampling_pipeline_res.bind_group_layout),
+            &BindGroupEntries::sequential((
+                view_texture,
+                &bind_groups.sampler,
+                uniforms_binding.clone(),
+            )),
+        ),
+    };
 
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
@@ -156,7 +167,7 @@ pub fn bloom(
 
     // First downsample pass
     {
-        let view = &bloom_texture.view(0);
+        let view = bloom_texture.view(0);
         let mut downsampling_first_pass =
             command_encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("bloom_downsampling_first_pass"),
@@ -182,7 +193,7 @@ pub fn bloom(
 
     // Other downsample passes
     for mip in 1..bloom_texture.mip_count {
-        let view = &bloom_texture.view(mip);
+        let view = bloom_texture.view(mip);
         let mut downsampling_pass = command_encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("bloom_downsampling_pass"),
             color_attachments: &[Some(RenderPassColorAttachment {
@@ -207,7 +218,7 @@ pub fn bloom(
 
     // Upsample passes except the final one
     for mip in (1..bloom_texture.mip_count).rev() {
-        let view = &bloom_texture.view(mip - 1);
+        let view = bloom_texture.view(mip - 1);
         let mut upsampling_pass = command_encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("bloom_upsampling_pass"),
             color_attachments: &[Some(RenderPassColorAttachment {
@@ -287,15 +298,36 @@ pub struct BloomTexture {
     #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
     texture: Vec<CachedTexture>,
     mip_count: u32,
+    /// bevy-render-targets patch: bloom's views and first bind group are
+    /// kept. A view of each mip, made when the texture is. Upstream makes a
+    /// view for each of the passes each frame: sixteen with eight mips.
+    views: Box<[TextureView]>,
 }
 
+/// bevy-render-targets patch: bloom's views and first bind group are kept.
+/// `false` makes them each frame as upstream does, for one run measured both
+/// ways.
+pub static BLOOM_VIEWS_ARE_KEPT: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
 impl BloomTexture {
+    /// bevy-render-targets patch: bloom's views and first bind group are kept
+    fn view(&self, base_mip_level: u32) -> &TextureView {
+        &self.views[base_mip_level as usize]
+    }
+
+    /// bevy-render-targets patch: bloom's views and first bind group are kept
+    fn with_views(self) -> Self {
+        let views = (0..self.mip_count).map(|mip| self.make_view(mip)).collect();
+        Self { views, ..self }
+    }
+
     #[cfg(any(
         not(feature = "webgl"),
         not(target_arch = "wasm32"),
         feature = "webgpu"
     ))]
-    fn view(&self, base_mip_level: u32) -> TextureView {
+    fn make_view(&self, base_mip_level: u32) -> TextureView {
         self.texture.texture.create_view(&TextureViewDescriptor {
             base_mip_level,
             mip_level_count: Some(1u32),
@@ -303,7 +335,7 @@ impl BloomTexture {
         })
     }
     #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
-    fn view(&self, base_mip_level: u32) -> TextureView {
+    fn make_view(&self, base_mip_level: u32) -> TextureView {
         self.texture[base_mip_level as usize]
             .texture
             .create_view(&TextureViewDescriptor {
@@ -312,15 +344,39 @@ impl BloomTexture {
                 ..Default::default()
             })
     }
+
+    /// bevy-render-targets patch: bloom's views and first bind group are
+    /// kept. Whether this is the texture the cache handed out again.
+    #[cfg(any(
+        not(feature = "webgl"),
+        not(target_arch = "wasm32"),
+        feature = "webgpu"
+    ))]
+    fn holds(&self, texture: &CachedTexture, mip_count: u32) -> bool {
+        self.mip_count == mip_count && self.texture.texture.id() == texture.texture.id()
+    }
+    #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
+    fn holds(&self, texture: &Vec<CachedTexture>, mip_count: u32) -> bool {
+        self.mip_count == mip_count
+            && self.texture.len() == texture.len()
+            && self
+                .texture
+                .iter()
+                .zip(texture)
+                .all(|(held, new)| held.texture.id() == new.texture.id())
+    }
 }
 
 fn prepare_bloom_textures(
     mut commands: Commands,
     mut texture_cache: ResMut<TextureCache>,
     render_device: Res<RenderDevice>,
-    views: Query<(Entity, &ExtractedCamera, &Bloom)>,
+    // bevy-render-targets patch: bloom's views and first bind group are kept
+    views: Query<(Entity, &ExtractedCamera, &Bloom, Option<&BloomTexture>)>,
 ) {
-    for (entity, camera, bloom) in &views {
+    let kept_from_frame_to_frame =
+        BLOOM_VIEWS_ARE_KEPT.load(core::sync::atomic::Ordering::Relaxed);
+    for (entity, camera, bloom, held) in &views {
         if let Some(viewport) = camera.physical_viewport_size {
             // How many times we can halve the resolution minus one so we don't go unnecessarily low
             let mip_count = bloom.max_mip_dimension.ilog2().max(2) - 1;
@@ -369,9 +425,22 @@ fn prepare_bloom_textures(
                 })
                 .collect();
 
-            commands
-                .entity(entity)
-                .insert(BloomTexture { texture, mip_count });
+            // bevy-render-targets patch: bloom's views and first bind group
+            // are kept. The cache was asked, which keeps the texture; where
+            // it is the one held, the component and its views stay.
+            if kept_from_frame_to_frame && held.is_some_and(|held| held.holds(&texture, mip_count))
+            {
+                continue;
+            }
+
+            commands.entity(entity).insert(
+                BloomTexture {
+                    texture,
+                    mip_count,
+                    views: Box::default(),
+                }
+                .with_views(),
+            );
         }
     }
 }
@@ -386,6 +455,15 @@ pub struct BloomBindGroups {
     cache_key: (TextureId, BufferId),
     #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
     cache_key: (Vec<TextureId>, BufferId),
+    /// bevy-render-targets patch: bloom's views and first bind group are
+    /// kept. The view's two main textures, lower id first, which
+    /// `downsampling_first` was made for.
+    main_textures: Option<[TextureViewId; 2]>,
+    /// The first downsampling pass's bind group for each of the two: the
+    /// pass reads whichever is the main texture when bloom runs, and that
+    /// alternates from frame to frame when a frame flips them an odd number
+    /// of times.
+    downsampling_first: [Option<(TextureViewId, BindGroup)>; 2],
     downsampling_bind_groups: Box<[BindGroup]>,
     upsampling_bind_groups: Box<[BindGroup]>,
     sampler: Sampler,
@@ -396,13 +474,34 @@ fn prepare_bloom_bind_groups(
     render_device: Res<RenderDevice>,
     downsampling_pipeline: Res<BloomDownsamplingPipeline>,
     upsampling_pipeline: Res<BloomUpsamplingPipeline>,
-    views: Query<(Entity, &BloomTexture, Option<&BloomBindGroups>)>,
+    views: Query<(
+        Entity,
+        &BloomTexture,
+        Option<&BloomBindGroups>,
+        // bevy-render-targets patch: bloom's views and first bind group are kept
+        Option<&ViewTarget>,
+    )>,
     uniforms: Res<ComponentUniforms<BloomUniforms>>,
     pipeline_cache: Res<PipelineCache>,
 ) {
     let sampler = &downsampling_pipeline.sampler;
+    let kept_from_frame_to_frame =
+        BLOOM_VIEWS_ARE_KEPT.load(core::sync::atomic::Ordering::Relaxed);
 
-    for (entity, bloom_texture, bloom_bind_groups) in &views {
+    for (entity, bloom_texture, bloom_bind_groups, view_target) in &views {
+        // bevy-render-targets patch: bloom's views and first bind group are
+        // kept. The two main textures in one order whichever is current.
+        let main_views = view_target
+            .filter(|_| kept_from_frame_to_frame)
+            .map(|view_target| {
+                let mut main_views = [
+                    view_target.main_texture_view(),
+                    view_target.main_texture_other_view(),
+                ];
+                main_views.sort_by_key(|view| view.id());
+                main_views
+            });
+        let main_textures = main_views.map(|main_views| main_views.map(TextureView::id));
         #[cfg(any(
             not(feature = "webgl"),
             not(target_arch = "wasm32"),
@@ -424,9 +523,30 @@ fn prepare_bloom_bind_groups(
 
         if let Some(b) = bloom_bind_groups
             && b.cache_key == cache_key
+            && b.main_textures == main_textures
         {
             continue;
         }
+
+        // bevy-render-targets patch: bloom's views and first bind group are kept
+        let downsampling_first = match main_views {
+            Some(main_views) => main_views.map(|main_view| {
+                Some((
+                    main_view.id(),
+                    render_device.create_bind_group(
+                        "bloom_downsampling_first_bind_group",
+                        &pipeline_cache
+                            .get_bind_group_layout(&downsampling_pipeline.bind_group_layout),
+                        &BindGroupEntries::sequential((
+                            main_view,
+                            sampler,
+                            uniforms.binding().unwrap(),
+                        )),
+                    ),
+                ))
+            }),
+            None => [None, None],
+        };
 
         let bind_group_count = bloom_texture.mip_count as usize - 1;
 
@@ -436,7 +556,7 @@ fn prepare_bloom_bind_groups(
                 "bloom_downsampling_bind_group",
                 &pipeline_cache.get_bind_group_layout(&downsampling_pipeline.bind_group_layout),
                 &BindGroupEntries::sequential((
-                    &bloom_texture.view(mip - 1),
+                    bloom_texture.view(mip - 1),
                     sampler,
                     uniforms.binding().unwrap(),
                 )),
@@ -449,7 +569,7 @@ fn prepare_bloom_bind_groups(
                 "bloom_upsampling_bind_group",
                 &pipeline_cache.get_bind_group_layout(&upsampling_pipeline.bind_group_layout),
                 &BindGroupEntries::sequential((
-                    &bloom_texture.view(mip),
+                    bloom_texture.view(mip),
                     sampler,
                     uniforms.binding().unwrap(),
                 )),
@@ -458,6 +578,8 @@ fn prepare_bloom_bind_groups(
 
         commands.entity(entity).insert(BloomBindGroups {
             cache_key,
+            main_textures,
+            downsampling_first,
             downsampling_bind_groups: downsampling_bind_groups.into_boxed_slice(),
             upsampling_bind_groups: upsampling_bind_groups.into_boxed_slice(),
             sampler: sampler.clone(),
