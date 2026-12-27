@@ -153,14 +153,33 @@ fn calculate_bounds_2d(
         }
     }
 
+    // bevy-render-targets patch: with fewer than `SERIAL_BELOW` rows to look at, the two
+    // passes over what changed are made on this thread. Cut as Bevy cuts a parallel pass (the
+    // largest table's rows over the threads of the pool), some hundreds of sprites and flat
+    // meshes were a task for every few of them, to find on most frames that none had changed.
+    const SERIAL_BELOW: usize = 8192;
+
     // Updated meshes can take the fast path with parallel component mutation
-    update_mesh_aabb
-        .par_iter_mut()
-        .for_each(|(mesh_handle, mut aabb)| {
+    if update_mesh_aabb
+        .iter()
+        .size_hint()
+        .1
+        .is_some_and(|rows| rows < SERIAL_BELOW)
+    {
+        for (mesh_handle, mut aabb) in &mut update_mesh_aabb {
             if let Some(new_aabb) = meshes.get(mesh_handle).and_then(MeshAabb::get_aabb) {
                 aabb.set_if_neq(new_aabb);
             }
-        });
+        }
+    } else {
+        update_mesh_aabb
+            .par_iter_mut()
+            .for_each(|(mesh_handle, mut aabb)| {
+                if let Some(new_aabb) = meshes.get(mesh_handle).and_then(MeshAabb::get_aabb) {
+                    aabb.set_if_neq(new_aabb);
+                }
+            });
+    }
 
     // Sprite helper
     let sprite_size = |sprite: &Sprite| -> Option<Vec2> {
@@ -190,16 +209,32 @@ fn calculate_bounds_2d(
     }
 
     // Updated sprites can take the fast path with parallel component mutation
-    update_sprite_aabb
-        .par_iter_mut()
-        .for_each(|(sprite, mut aabb, anchor)| {
+    if update_sprite_aabb
+        .iter()
+        .size_hint()
+        .1
+        .is_some_and(|rows| rows < SERIAL_BELOW)
+    {
+        for (sprite, mut aabb, anchor) in &mut update_sprite_aabb {
             if let Some(size) = sprite_size(sprite) {
                 aabb.set_if_neq(Aabb {
                     center: (-anchor.as_vec() * size).extend(0.0).into(),
                     half_extents: (0.5 * size).extend(0.0).into(),
                 });
             }
-        });
+        }
+    } else {
+        update_sprite_aabb
+            .par_iter_mut()
+            .for_each(|(sprite, mut aabb, anchor)| {
+                if let Some(size) = sprite_size(sprite) {
+                    aabb.set_if_neq(Aabb {
+                        center: (-anchor.as_vec() * size).extend(0.0).into(),
+                        half_extents: (0.5 * size).extend(0.0).into(),
+                    });
+                }
+            });
+    }
 }
 
 #[cfg(test)]
