@@ -318,6 +318,49 @@ impl<'a> SetViewVisibility for Mut<'a, ViewVisibility> {
 #[reflect(Component, Default, Debug)]
 pub struct NoFrustumCulling;
 
+/// bevy-render-targets patch: the least a camera draws (`mythics_patches::draw_no_smaller`), at
+/// its place, as a mesh is held against it.
+#[derive(Clone, Copy, Debug)]
+pub struct TooSmall {
+    from: bevy_math::Vec3A,
+    /// The radius for each metre of distance under which a mesh is too small, or for any
+    /// distance where the camera has no perspective.
+    radius: f32,
+    perspective: bool,
+}
+
+impl TooSmall {
+    /// None where the camera draws whatever its size.
+    pub fn new(
+        world: bevy_ecs::world::WorldId,
+        view: Entity,
+        camera: &Camera,
+        place: &GlobalTransform,
+    ) -> Option<Self> {
+        let smallest =
+            mythics_patches::smallest_drawn(mythics_patches::world_number(&world), view.to_bits());
+        let clip_from_view = camera.clip_from_view();
+        // A sphere is `radius * y_axis.y / distance` of the picture's height high.
+        let scale = clip_from_view.y_axis.y.abs();
+        (smallest > 0.0 && scale > 0.0).then(|| Self {
+            from: place.translation_vec3a(),
+            radius: smallest / scale,
+            perspective: clip_from_view.w_axis.w == 0.0,
+        })
+    }
+
+    /// Whether what is inside `sphere` is too small to be drawn. Never where the camera is
+    /// inside it.
+    #[inline]
+    pub fn is(&self, sphere: &Sphere) -> bool {
+        if !self.perspective {
+            return sphere.radius < self.radius;
+        }
+        let least = self.from.distance_squared(sphere.center) * self.radius * self.radius;
+        sphere.radius * sphere.radius < least
+    }
+}
+
 /// Use this component to enable dynamic skinned mesh bounds. The [`Aabb`]
 /// component of the skinned mesh will be automatically updated each frame based
 /// on the current joint transforms.
@@ -558,7 +601,7 @@ const PARALLEL_ROWS: usize = 2048;
 
 /// The fewest rows a task of the culling pass is given: a row there is a frustum test, not
 /// a flag.
-const PARALLEL_CULLED_ROWS: usize = 1024;
+const PARALLEL_CULLED_ROWS: usize = 2048;
 
 /// Whether a query's iterator, by the most rows it can yield, is a pass to make on the
 /// calling thread. The count is of the rows of the tables the query matches, whatever its
@@ -794,6 +837,7 @@ fn reset_view_visibility(mut reset_query: Query<&mut ViewVisibility, Without<NoC
 /// To ensure that an entity is checked for visibility, make sure that it has a
 /// [`VisibilityClass`] component and that that component is nonempty.
 pub fn check_visibility_cpu_culling(
+    world: bevy_ecs::world::WorldId,
     mut thread_queues: Local<Parallel<TypeIdHashMap<Vec<Entity>>>>,
     mut view_query: Query<(
         Entity,
@@ -802,6 +846,7 @@ pub fn check_visibility_cpu_culling(
         Option<&RenderLayers>,
         &Camera,
         Has<NoCpuCulling>,
+        Option<&GlobalTransform>,
     )>,
     mut visible_aabb_query: Query<
         (
@@ -822,12 +867,14 @@ pub fn check_visibility_cpu_culling(
 ) {
     let visible_entity_ranges = visible_entity_ranges.as_deref();
 
-    for (view, mut visible_entities, frustum, maybe_view_mask, camera, no_cpu_culling_camera) in
+    for (view, mut visible_entities, frustum, maybe_view_mask, camera, no_cpu_culling_camera, place) in
         &mut view_query
     {
         if !camera.is_active {
             continue;
         }
+        // bevy-render-targets patch: see `TooSmall`.
+        let too_small = place.and_then(|place| TooSmall::new(world, view, camera, place));
 
         let view_mask = maybe_view_mask.unwrap_or_default();
 
@@ -880,6 +927,9 @@ pub fn check_visibility_cpu_culling(
                             center: world_from_local.transform_point3a(model_aabb.center),
                             radius: transform.radius_vec3a(model_aabb.half_extents),
                         };
+                        if too_small.is_some_and(|too_small| too_small.is(&model_sphere)) {
+                            return;
+                        }
                         // Do quick sphere-based frustum culling
                         if !frustum.intersects_sphere(&model_sphere, false) {
                             return;
