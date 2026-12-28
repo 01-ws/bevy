@@ -38,6 +38,17 @@ pub struct SingleThreadedExecutor {
     unapplied_systems: FixedBitSet,
     /// Setting when true applies deferred system buffers after all systems have run
     apply_final_deferred: bool,
+    /// bevy-render-targets patch: what a system is, is asked once.
+    ///
+    /// The systems that are sync points, the ones with buffers to apply, and
+    /// the ones nothing decides about: no condition of their own and no set
+    /// with one. Upstream asks each of the three of every system in every
+    /// run, through a pointer to it, and applies the buffers of systems that
+    /// have none. Of a frame with some two thousand systems, most of which
+    /// have nothing to do, that was a good part.
+    sync_points: FixedBitSet,
+    with_buffers: FixedBitSet,
+    unconditional: FixedBitSet,
 }
 
 impl SystemExecutor for SingleThreadedExecutor {
@@ -48,6 +59,20 @@ impl SystemExecutor for SingleThreadedExecutor {
         self.evaluated_sets = FixedBitSet::with_capacity(set_count);
         self.completed_systems = FixedBitSet::with_capacity(sys_count);
         self.unapplied_systems = FixedBitSet::with_capacity(sys_count);
+        // bevy-render-targets patch: what a system is, is asked once.
+        self.sync_points = FixedBitSet::with_capacity(sys_count);
+        self.with_buffers = FixedBitSet::with_capacity(sys_count);
+        self.unconditional = FixedBitSet::with_capacity(sys_count);
+        for (index, system) in schedule.systems.iter().enumerate() {
+            let system = &system.system;
+            self.sync_points.set(index, is_apply_deferred(&**system));
+            self.with_buffers.set(index, system.has_deferred());
+            self.unconditional.set(
+                index,
+                schedule.system_conditions[index].is_empty()
+                    && schedule.sets_with_conditions_of_systems[index].is_clear(),
+            );
+        }
     }
 
     fn run(
@@ -74,12 +99,16 @@ impl SystemExecutor for SingleThreadedExecutor {
         for system_index in 0..schedule.systems.len() {
             let system = &mut schedule.systems[system_index].system;
 
-            #[cfg(feature = "trace")]
-            let name = system.name();
-            #[cfg(feature = "trace")]
-            let should_run_span = info_span!("check_conditions", name = name.to_string()).entered();
-
+            // bevy-render-targets patch: a system nothing decides about runs.
             let mut should_run = !self.completed_systems.contains(system_index);
+            if !self.unconditional.contains(system_index) {
+            // bevy-render-targets patch: the name is made where the span is.
+            // Upstream made it, a copy of the system's, for every system in
+            // every run, whether or not anybody listened.
+            #[cfg(feature = "trace")]
+            let should_run_span =
+                info_span!("check_conditions", name = system.name().to_string()).entered();
+
             for set_idx in schedule.sets_with_conditions_of_systems[system_index].ones() {
                 if self.evaluated_sets.contains(set_idx) {
                     continue;
@@ -116,6 +145,7 @@ impl SystemExecutor for SingleThreadedExecutor {
 
             #[cfg(feature = "trace")]
             should_run_span.exit();
+            }
 
             #[cfg(feature = "hotpatching")]
             if hotpatch_tick.is_newer_than(system.get_last_run(), world.change_tick()) {
@@ -129,7 +159,7 @@ impl SystemExecutor for SingleThreadedExecutor {
                 continue;
             }
 
-            if is_apply_deferred(&**system) {
+            if self.sync_points.contains(system_index) {
                 self.apply_deferred(schedule, world, error_handler);
                 continue;
             }
@@ -159,7 +189,9 @@ impl SystemExecutor for SingleThreadedExecutor {
                 (f)(system);
             }
 
-            self.unapplied_systems.insert(system_index);
+            if self.with_buffers.contains(system_index) {
+                self.unapplied_systems.insert(system_index);
+            }
         }
 
         if self.apply_final_deferred {
@@ -184,6 +216,9 @@ impl SingleThreadedExecutor {
             completed_systems: FixedBitSet::new(),
             unapplied_systems: FixedBitSet::new(),
             apply_final_deferred: true,
+            sync_points: FixedBitSet::new(),
+            with_buffers: FixedBitSet::new(),
+            unconditional: FixedBitSet::new(),
         }
     }
 

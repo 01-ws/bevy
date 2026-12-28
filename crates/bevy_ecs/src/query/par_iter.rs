@@ -103,7 +103,8 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryParIter<'w, 's, D, F> {
         #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
         {
             let thread_count = bevy_tasks::ComputeTaskPool::get().thread_num();
-            if thread_count <= 1 {
+            // bevy-render-targets patch: one batch is run where it is.
+            if thread_count <= 1 || self.is_one_batch() {
                 let init = init();
                 // SAFETY: See the safety comment above.
                 unsafe {
@@ -128,6 +129,45 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryParIter<'w, 's, D, F> {
                 }
             }
         }
+    }
+
+    /// bevy-render-targets patch: one batch is run where it is.
+    ///
+    /// Whether all the rows there are to look at are no more than the least a
+    /// batch may hold. They would be handed to the pool as one task, or as one
+    /// for each of a few small archetypes: a worker is woken, the caller waits
+    /// for it, and on a level of some hundred things that took longer than the
+    /// rows. Whoever says nothing of the least a batch may hold (1) is not
+    /// asked: a few rows may each be much work.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+    fn is_one_batch(&self) -> bool {
+        let least = self.batching_strategy.batch_size_limits.start;
+        if least <= 1 {
+            return false;
+        }
+        let ids = self.state.matched_storage_ids.iter();
+        let mut rows = 0;
+        if self.state.is_dense {
+            // SAFETY: We only access table metadata.
+            let tables = unsafe { &self.world.world_metadata().storages().tables };
+            for id in ids {
+                // SAFETY: The if check ensures that matched_storage_ids stores TableIds
+                rows += unsafe { tables[id.table_id].entity_count() } as usize;
+                if rows > least {
+                    return false;
+                }
+            }
+        } else {
+            let archetypes = &self.world.archetypes();
+            for id in ids {
+                // SAFETY: The if check ensures that matched_storage_ids stores ArchetypeIds
+                rows += unsafe { archetypes[id.archetype_id].len() } as usize;
+                if rows > least {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
