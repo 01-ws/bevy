@@ -51,6 +51,8 @@ impl Plugin for WindowRenderPlugin {
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
+                // bevy-render-targets patch: a picture is shown from a thread of its own.
+                .init_resource::<Presenter>()
                 .add_systems(ExtractSchedule, extract_windows.before(extract_cameras))
                 .add_systems(
                     Render,
@@ -106,12 +108,134 @@ impl ExtractedWindow {
     }
 
     pub fn present(&mut self, queue: &RenderQueue) {
+        self.present_by(queue, None);
+    }
+
+    /// bevy-render-targets patch: a picture is shown from a thread of its own.
+    /// [`present`](Self::present), by `presenter` where there is one.
+    pub fn present_by(&mut self, queue: &RenderQueue, presenter: Option<&Presenter>) {
         if let Some(surface_texture) = self.swap_chain_texture.take() {
             // TODO(clean): winit docs recommends calling pre_present_notify before this.
             // though `present()` doesn't present the frame, it schedules it to be presented
             // by wgpu.
             // https://docs.rs/winit/0.29.9/wasm32-unknown-unknown/winit/window/struct.Window.html#method.pre_present_notify
-            surface_texture.present(queue);
+            match presenter {
+                Some(presenter) => presenter.present(surface_texture, queue),
+                None => surface_texture.present(queue),
+            }
+        }
+    }
+}
+
+/// bevy-render-targets patch: a picture is shown from a thread of its own.
+/// `false` shows it from the render thread, as upstream does, for one run
+/// measured both ways.
+pub static PICTURES_ARE_SHOWN_FROM_THEIR_OWN_THREAD: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
+/// bevy-render-targets patch: a picture is shown from a thread of its own.
+///
+/// Handing a finished picture to the display is a call into the driver and
+/// the system that took the render thread 0.3 ms a frame under DirectX 12 and
+/// 0.2 under Vulkan, with nothing for it to wait for: what it does next, the
+/// frame's clean-up and the next frame's extraction, does not touch the
+/// window's surface. The next frame begins by waiting for it
+/// ([`finish_showing`]), so pictures are shown in their order, one at a time,
+/// and a surface is never configured, asked for a texture or dropped while its
+/// last is being shown.
+#[derive(Resource)]
+pub struct Presenter {
+    #[cfg(not(target_arch = "wasm32"))]
+    thread: std::sync::Mutex<PresenterThread>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct PresenterThread {
+    pictures: std::sync::mpsc::Sender<(SurfaceTexture, RenderQueue)>,
+    shown: std::sync::mpsc::Receiver<()>,
+    /// Pictures handed over and not yet known to be shown.
+    under_way: u32,
+}
+
+impl Default for Presenter {
+    #[cfg(target_arch = "wasm32")]
+    fn default() -> Self {
+        Self {}
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn default() -> Self {
+        let (pictures, taken) = std::sync::mpsc::channel::<(SurfaceTexture, RenderQueue)>();
+        let (done, shown) = std::sync::mpsc::channel();
+        // Without the thread nobody takes a picture, and each is shown by who
+        // hands it over.
+        if let Err(error) = std::thread::Builder::new()
+            .name("Present".into())
+            .spawn(move || {
+                for (picture, queue) in taken {
+                    picture.present(&queue);
+                    if done.send(()).is_err() {
+                        break;
+                    }
+                }
+            })
+        {
+            warn!("No thread to show pictures from, the render thread shows them: {error}");
+        }
+        Self {
+            thread: std::sync::Mutex::new(PresenterThread {
+                pictures,
+                shown,
+                under_way: 0,
+            }),
+        }
+    }
+}
+
+/// bevy-render-targets patch: a picture is shown from a thread of its own.
+///
+/// The last frame's picture is shown before anything of the next is done: a
+/// window's surface may be taken over, configured or dropped by whoever comes
+/// first (frame generation, a device made anew), and under DirectX 12 a window
+/// is refused a swapchain while its last is held by anyone.
+pub(crate) fn finish_showing(presenter: Option<Res<Presenter>>) {
+    if let Some(presenter) = presenter {
+        presenter.finish();
+    }
+}
+
+impl Presenter {
+    fn present(&self, picture: SurfaceTexture, queue: &RenderQueue) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let picture = {
+            let on = PICTURES_ARE_SHOWN_FROM_THEIR_OWN_THREAD
+                .load(core::sync::atomic::Ordering::Relaxed);
+            match self.thread.lock() {
+                Ok(mut thread) if on => match thread.pictures.send((picture, queue.clone())) {
+                    Ok(()) => {
+                        thread.under_way += 1;
+                        return;
+                    }
+                    // The thread is gone.
+                    Err(back) => back.0 .0,
+                },
+                _ => picture,
+            }
+        };
+        picture.present(queue);
+    }
+
+    /// Waits until every picture handed over has been shown.
+    pub fn finish(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(mut thread) = self.thread.lock() {
+            while thread.under_way > 0 {
+                if thread.shown.recv().is_err() {
+                    thread.under_way = 0;
+                    break;
+                }
+                thread.under_way -= 1;
+            }
         }
     }
 }
@@ -166,8 +290,12 @@ fn extract_windows(
 
         extracted_window.size_changed = new_width != extracted_window.physical_width
             || new_height != extracted_window.physical_height;
-        extracted_window.present_mode_changed =
-            window.present_mode != extracted_window.present_mode;
+        // bevy-render-targets patch: a window's frame latency can be changed while it is open.
+        // Upstream reads it once, when the window gets its swapchain.
+        extracted_window.present_mode_changed = window.present_mode != extracted_window.present_mode
+            || window.desired_maximum_frame_latency
+                != extracted_window.desired_maximum_frame_latency;
+        extracted_window.desired_maximum_frame_latency = window.desired_maximum_frame_latency;
 
         if extracted_window.size_changed {
             debug!(
@@ -551,6 +679,11 @@ pub fn create_surfaces(
             data.configuration.height = window.physical_height;
             let caps = data.surface.get_capabilities(&render_adapter);
             data.configuration.present_mode = present_mode(&window, &caps);
+            // bevy-render-targets patch: with the latency the window asks for now.
+            data.configuration.desired_maximum_frame_latency = window
+                .desired_maximum_frame_latency
+                .map(NonZero::<u32>::get)
+                .unwrap_or(DEFAULT_DESIRED_MAXIMUM_FRAME_LATENCY);
             if !configure(&render_device, &data.surface, &data.configuration, true) {
                 data.refused = true;
             }

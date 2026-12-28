@@ -1,7 +1,7 @@
 use core::panic::AssertUnwindSafe;
 use std::panic::{catch_unwind, resume_unwind};
 
-use async_channel::{Receiver, Sender};
+use async_channel::{Receiver, Sender, TryRecvError};
 
 use bevy_app::{App, AppExit, Plugin, SubApp};
 use bevy_derive::AppLabel;
@@ -21,12 +21,83 @@ use crate::RenderApp;
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, AppLabel, Default)]
 pub struct RenderExtractApp;
 
+/// bevy-render-targets patch: the two threads wait awake for a moment.
+///
+/// The main thread and the render thread hand the render world to and fro once
+/// a frame, and whichever came first slept until the other was done. Going to
+/// sleep and being woken by the system take some tens of microseconds each,
+/// twice a frame: nothing at a hundred frames a second and a tenth of a frame
+/// at six hundred. Whoever waits looks for the world again and again for as
+/// long as [`LONGEST_AWAKE`] first, and sleeps after that.
+///
+/// Only where it is likely to come in that time: a thread whose last wait was
+/// longer sleeps at once, as it does in a game that waits for the display or
+/// for the graphics card, so nothing is burnt there. And not on a processor
+/// of few threads, where the one it waits for may need this one's.
+struct Awake {
+    may: bool,
+    last_was_short: bool,
+}
+
+/// bevy-render-targets patch: how long a thread waits awake.
+const LONGEST_AWAKE: core::time::Duration = core::time::Duration::from_micros(200);
+
+/// bevy-render-targets patch: `false` has both threads sleep at once, as
+/// upstream does, for one run measured both ways.
+pub static THREADS_WAIT_AWAKE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
+impl Default for Awake {
+    fn default() -> Self {
+        Self {
+            may: std::thread::available_parallelism().is_ok_and(|threads| threads.get() > 4),
+            last_was_short: true,
+        }
+    }
+}
+
+impl Awake {
+    /// What `receiver` is handed within the time a thread waits awake, doing
+    /// `meanwhile` between looks. `None` where it is to be slept for, and
+    /// where the other side is gone, which whoever sleeps for it finds out.
+    fn wait<T>(&self, receiver: &Receiver<T>, mut meanwhile: impl FnMut()) -> Option<T> {
+        if !self.may
+            || !self.last_was_short
+            || !THREADS_WAIT_AWAKE.load(core::sync::atomic::Ordering::Relaxed)
+        {
+            return receiver.try_recv().ok();
+        }
+        let since = bevy_platform::time::Instant::now();
+        loop {
+            // The clock is not read at every look.
+            for _ in 0..32 {
+                match receiver.try_recv() {
+                    Ok(handed) => return Some(handed),
+                    Err(TryRecvError::Closed) => return None,
+                    Err(TryRecvError::Empty) => core::hint::spin_loop(),
+                }
+            }
+            meanwhile();
+            if since.elapsed() > LONGEST_AWAKE {
+                return None;
+            }
+        }
+    }
+
+    /// Says how long the wait was, asleep or awake.
+    fn waited(&mut self, long: core::time::Duration) {
+        self.last_was_short = long < LONGEST_AWAKE;
+    }
+}
+
 /// Channels used by the main app to send and receive the render app.
 #[derive(Resource)]
 pub struct RenderAppChannels {
     app_to_render_sender: Sender<SubApp>,
     render_to_app_receiver: Receiver<SubApp>,
     render_app_in_render_thread: bool,
+    /// bevy-render-targets patch: the two threads wait awake for a moment.
+    awake: Awake,
     /// Pumped during shutdown so the render app's main-thread tasks can finish.
     main_thread_executor: MainThreadExecutor,
 }
@@ -45,6 +116,7 @@ impl RenderAppChannels {
             app_to_render_sender,
             render_to_app_receiver,
             render_app_in_render_thread: false,
+            awake: Awake::default(),
             main_thread_executor,
         }
     }
@@ -185,13 +257,21 @@ impl Plugin for PipelinedRenderingPlugin {
                 let _span = bevy_log::info_span!("render thread").entered();
 
                 let compute_task_pool = ComputeTaskPool::get();
+                // bevy-render-targets patch: the two threads wait awake for a moment.
+                let mut awake = Awake::default();
                 loop {
+                    let since = bevy_platform::time::Instant::now();
+                    let handed = awake.wait(&app_to_render_receiver, || {});
                     // run a scope here to allow main world to use this thread while it's waiting for the render app
-                    let sent_app = compute_task_pool
-                        .scope(|s| {
-                            s.spawn(async { app_to_render_receiver.recv().await });
-                        })
-                        .pop();
+                    let sent_app = match handed {
+                        Some(render_app) => Some(Ok(render_app)),
+                        None => compute_task_pool
+                            .scope(|s| {
+                                s.spawn(async { app_to_render_receiver.recv().await });
+                            })
+                            .pop(),
+                    };
+                    awake.waited(since.elapsed());
                     let Some(Ok(mut render_app)) = sent_app else {
                         break;
                     };
@@ -221,13 +301,31 @@ fn renderer_extract(app_world: &mut World, _world: &mut World) {
         world.resource_scope(|world, mut render_channels: Mut<RenderAppChannels>| {
             // we use a scope here to run any main thread tasks that the render world still needs to run
             // while we wait for the render world to be received.
-            if let Some(mut render_app) = ComputeTaskPool::get()
-                .scope_with_executor(true, Some(&*main_thread_executor.0), |s| {
-                    s.spawn(async { render_channels.recv().await });
-                })
-                .pop()
-                .unwrap()
-            {
+            // bevy-render-targets patch: the two threads wait awake for a moment, and those
+            // tasks are run meanwhile.
+            let since = bevy_platform::time::Instant::now();
+            let ticker = main_thread_executor.0.ticker();
+            let handed = render_channels
+                .awake
+                .wait(&render_channels.render_to_app_receiver, || {
+                    if let Some(ticker) = &ticker {
+                        while ticker.try_tick() {}
+                    }
+                });
+            let handed = match handed {
+                Some(render_app) => {
+                    render_channels.render_app_in_render_thread = false;
+                    Some(render_app)
+                }
+                None => ComputeTaskPool::get()
+                    .scope_with_executor(true, Some(&*main_thread_executor.0), |s| {
+                        s.spawn(async { render_channels.recv().await });
+                    })
+                    .pop()
+                    .unwrap(),
+            };
+            render_channels.awake.waited(since.elapsed());
+            if let Some(mut render_app) = handed {
                 render_app.extract(world);
 
                 render_channels.send_blocking(render_app);

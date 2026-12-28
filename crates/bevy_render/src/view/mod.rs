@@ -1379,7 +1379,17 @@ pub fn cleanup_view_targets_for_resize(
     mut commands: Commands,
     windows: Query<(MainEntity, &ExtractedWindow)>,
     cameras: Query<(Entity, &ExtractedCamera), With<ViewTarget>>,
+    // bevy-render-targets patch: a camera that was switched off lets go of what it drew to.
+    //
+    // It is no longer extracted, and kept the target of its last frame for good: the window's
+    // texture of that frame among it, and under DirectX 12 a window one of whose textures is held
+    // cannot be resized nor given another swapchain. A game whose menu camera gave way to its
+    // match camera was refused every change of its window's size.
+    switched_off: Query<Entity, (With<ViewTarget>, Without<ExtractedCamera>)>,
 ) {
+    for entity in &switched_off {
+        commands.entity(entity).remove::<ViewTarget>();
+    }
     for (entity, camera) in &cameras {
         if let Some(NormalizedRenderTarget::Window(window_ref)) = &camera.target
             && let Some((_, window)) = windows.iter().find(|(e, _)| *e == window_ref.entity())

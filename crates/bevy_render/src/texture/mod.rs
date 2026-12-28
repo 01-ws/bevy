@@ -14,8 +14,9 @@ pub use texture_cache::*;
 
 use crate::{
     extract_resource::ExtractResourcePlugin, init_gpu_resource, render_asset::RenderAssetPlugin,
-    render_resource::DefaultImageSamplerDescriptor, GpuResourceAppExt, Render, RenderApp,
-    RenderStartup, RenderSystems,
+    render_resource::DefaultImageSamplerDescriptor,
+    renderer::RenderDevice,
+    GpuResourceAppExt, Render, RenderApp, RenderStartup, RenderSystems,
 };
 use bevy_app::{App, Plugin};
 use bevy_asset::AssetApp;
@@ -39,7 +40,10 @@ impl Plugin for TexturePlugin {
                 .allow_ambiguous_resource::<TextureCache>()
                 .add_systems(
                     Render,
-                    update_texture_cache_system.in_set(RenderSystems::Cleanup),
+                    (
+                        update_texture_cache_system.in_set(RenderSystems::Cleanup),
+                        remake_default_sampler.in_set(RenderSystems::ExtractCommands),
+                    ),
                 );
         }
     }
@@ -77,5 +81,24 @@ impl Plugin for TexturePlugin {
                     .ambiguous_with_all(),
             );
         }
+    }
+}
+
+/// bevy-render-targets patch: makes the default sampler again when the most anisotropy has
+/// changed, for the textures loaded from then on.
+fn remake_default_sampler(
+    mut made_with: Local<Option<u16>>,
+    descriptor: Option<Res<DefaultImageSamplerDescriptor>>,
+    device: Res<RenderDevice>,
+    sampler: Option<ResMut<DefaultImageSampler>>,
+) {
+    let (Some(descriptor), Some(mut sampler)) = (descriptor, sampler) else {
+        return;
+    };
+    let most = mythics_patches::most_anisotropy();
+    // The first was made at the start, with what was the most then: it is made again once.
+    if *made_with != Some(most) {
+        *made_with = Some(most);
+        sampler.0 = device.create_sampler(&descriptor.as_wgpu());
     }
 }

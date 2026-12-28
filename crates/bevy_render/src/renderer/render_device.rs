@@ -261,7 +261,12 @@ impl RenderDevice {
     ///
     /// `desc` specifies the behavior of the sampler.
     pub fn create_sampler(&self, desc: &wgpu::SamplerDescriptor) -> Sampler {
-        let wgpu_sampler = self.device.create_sampler(desc);
+        // bevy-render-targets patch: no more anisotropy than the program's most.
+        let most = mythics_patches::most_anisotropy();
+        let wgpu_sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
+            anisotropy_clamp: desc.anisotropy_clamp.min(most),
+            ..desc.clone()
+        });
         Sampler::from(wgpu_sampler)
     }
 
