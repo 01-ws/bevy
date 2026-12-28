@@ -54,13 +54,18 @@ impl Plugin for WindowRenderPlugin {
                 // bevy-render-targets patch: a picture is shown from a thread of its own.
                 .init_resource::<Presenter>()
                 .add_systems(ExtractSchedule, extract_windows.before(extract_cameras))
-                .add_systems(
-                    Render,
-                    create_surfaces
-                        .run_if(need_surface_configuration)
-                        .before(prepare_windows),
-                )
                 .add_systems(Render, prepare_windows.in_set(RenderSystems::PrepareViews));
+
+            let create_surfaces = create_surfaces.run_if(need_surface_configuration);
+            // bevy-render-targets patch: a window of Apple's is touched on the main thread
+            // alone. `Render` runs on the render thread, and hands such a system over only
+            // where its executor is Bevy's many-threaded one; the extraction is on the main
+            // thread whatever runs it. A new window has its surface a frame later for it.
+            if cfg!(any(target_os = "macos", target_os = "ios")) {
+                render_app.add_systems(ExtractSchedule, create_surfaces.after(extract_windows));
+            } else {
+                render_app.add_systems(Render, create_surfaces.before(prepare_windows));
+            }
         }
     }
 }
@@ -565,7 +570,11 @@ pub fn create_surfaces(
     render_device: Res<RenderDevice>,
     // bevy-render-targets patch: the windows without a swapchain, and since when.
     mut refused: Local<bevy_ecs::entity::EntityHashMap<bevy_platform::time::Instant>>,
+    presenter: Option<Res<Presenter>>,
 ) {
+    // bevy-render-targets patch: in the extraction the last picture may still be on its way
+    // to the display, and a surface is not configured under it.
+    finish_showing(presenter);
     refused.retain(|entity, _| windows.contains(*entity));
     for (entity, mut window, handle, mut maybe_surface_data) in &mut windows {
         // bevy-render-targets patch: a surface refused a swapchain is dropped
