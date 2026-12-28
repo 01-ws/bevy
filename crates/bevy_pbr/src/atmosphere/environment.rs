@@ -91,7 +91,9 @@ fn sky_made_of(
     suns: &Query<&crate::ExtractedDirectionalLight>,
 ) -> Vec<u64> {
     use bevy_color::ColorToComponents;
-    let bits = |value: f32| u64::from(value.to_bits());
+    // Nought is one number here: `-0.0` has other bits, and a camera in the middle of a level
+    // goes from the one to the other with every step.
+    let bits = |value: f32| u64::from((value + 0.0).to_bits());
     let place = view.world_from_view.translation();
     let mut made_of = vec![
         mythics_patches::devices_made(),
