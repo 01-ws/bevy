@@ -427,6 +427,7 @@ pub fn atmosphere_environment(
     pipeline_cache: Res<PipelineCache>,
     pipelines: Res<AtmosphereProbePipeline>,
     // bevy-render-targets patch: the sky's light is kept
+    tables: Res<crate::resources::AtmosphereLutPipelines>,
     made_of: Query<(
         &GpuAtmosphere,
         &GpuAtmosphereSettings,
@@ -454,7 +455,18 @@ pub fn atmosphere_environment(
     // bevy-render-targets patch: the sky's light is kept. What the sky over
     // this view is made of, against what each of its cubemaps was drawn of.
     if let Ok((atmosphere, settings, bind_groups, seen_from)) = made_of.get(view_entity) {
-        let sky = sky_made_of(atmosphere, settings, bind_groups, seen_from, &suns);
+        let mut sky = sky_made_of(atmosphere, settings, bind_groups, seen_from, &suns);
+        // The tables are drawn once their four pipelines are compiled, which can be after
+        // this one is: a cubemap drawn before that is of an empty sky, and is no map to keep.
+        let tables_are_drawn = [
+            tables.transmittance_lut,
+            tables.multiscattering_lut,
+            tables.sky_view_lut,
+            tables.aerial_view_lut,
+        ]
+        .into_iter()
+        .all(|table| pipeline_cache.get_compute_pipeline(table).is_some());
+        sky.push(u64::from(tables_are_drawn));
         for (probe, bind_groups, _, is_view) in probe_query.iter() {
             if is_view && probe != view_entity {
                 continue;
