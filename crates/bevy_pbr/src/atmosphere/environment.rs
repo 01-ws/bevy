@@ -66,6 +66,59 @@ pub struct AtmosphereProbeBindGroups {
     ),
 }
 
+impl AtmosphereProbeBindGroups {
+    /// bevy-render-targets patch: the sky's light is kept. Which textures and
+    /// buffers it binds, as bits.
+    fn bits(&self) -> impl Iterator<Item = u64> {
+        use core::hash::{BuildHasher, Hash, Hasher};
+        let mut hasher = bevy_platform::hash::FixedHasher.build_hasher();
+        self.key.hash(&mut hasher);
+        core::iter::once(hasher.finish())
+    }
+}
+
+/// bevy-render-targets patch: the sky's light is kept.
+///
+/// All that the sky's cubemap is drawn of, as bits: the atmosphere, its
+/// settings and tables, the device, the suns, how bright the view is exposed,
+/// and where it stands: to 8 m of height and 256 m along the ground, over
+/// which a sky some kilometres deep does not change to be seen.
+fn sky_made_of(
+    atmosphere: &GpuAtmosphere,
+    settings: &GpuAtmosphereSettings,
+    bind_groups: &crate::resources::AtmosphereBindGroups,
+    view: &bevy_render::view::ExtractedView,
+    suns: &Query<&crate::ExtractedDirectionalLight>,
+) -> Vec<u64> {
+    use bevy_color::ColorToComponents;
+    let bits = |value: f32| u64::from(value.to_bits());
+    let place = view.world_from_view.translation();
+    let mut made_of = vec![
+        mythics_patches::devices_made(),
+        bind_groups.tables_bits(),
+        bits((place.x / 256.0).round()),
+        bits((place.y / 8.0).round()),
+        bits((place.z / 256.0).round()),
+        u64::from(settings.sky_view_lut_samples),
+        u64::from(settings.sky_max_samples),
+        u64::from(settings.rendering_method),
+        bits(atmosphere.inner_radius),
+        bits(atmosphere.outer_radius),
+    ];
+    made_of.extend(atmosphere.ground_albedo.to_array().map(bits));
+    made_of.extend(atmosphere.world_to_atmosphere.to_cols_array().map(bits));
+    for sun in suns {
+        made_of.extend(sun.color.to_f32_array().map(bits));
+        made_of.extend(sun.transform.back().to_array().map(bits));
+        made_of.extend([
+            bits(sun.illuminance),
+            bits(sun.sun_disk_angular_size),
+            bits(sun.sun_disk_intensity),
+        ]);
+    }
+    made_of
+}
+
 #[derive(Resource)]
 pub struct AtmosphereProbeLayouts {
     pub environment: BindGroupLayoutDescriptor,
@@ -373,6 +426,15 @@ pub fn atmosphere_environment(
     )>,
     pipeline_cache: Res<PipelineCache>,
     pipelines: Res<AtmosphereProbePipeline>,
+    // bevy-render-targets patch: the sky's light is kept
+    made_of: Query<(
+        &GpuAtmosphere,
+        &GpuAtmosphereSettings,
+        &crate::resources::AtmosphereBindGroups,
+        &bevy_render::view::ExtractedView,
+    )>,
+    suns: Query<&crate::ExtractedDirectionalLight>,
+    mut skies: ResMut<crate::generate::SkyLightsHeld>,
     mut ctx: RenderContext,
 ) {
     let Some(environment_pipeline) = pipeline_cache.get_compute_pipeline(pipelines.environment)
@@ -389,6 +451,35 @@ pub fn atmosphere_environment(
         lights_uniforms_offset,
     ) = view.into_inner();
 
+    // bevy-render-targets patch: the sky's light is kept. What the sky over
+    // this view is made of, against what each of its cubemaps was drawn of.
+    if let Ok((atmosphere, settings, bind_groups, seen_from)) = made_of.get(view_entity) {
+        let sky = sky_made_of(atmosphere, settings, bind_groups, seen_from, &suns);
+        for (probe, bind_groups, _, is_view) in probe_query.iter() {
+            if is_view && probe != view_entity {
+                continue;
+            }
+            let mut now = sky.clone();
+            now.extend(bind_groups.bits());
+            let held = skies.0.entry(probe).or_insert_with(|| crate::generate::SkyLightHeld {
+                made_of: Vec::new(),
+                filtered_into: None,
+                passes: crate::generate::SKY_LIGHT_PASSES,
+            });
+            if held.made_of != now {
+                held.made_of = now;
+                held.passes = crate::generate::SKY_LIGHT_PASSES;
+            }
+        }
+        skies.0.retain(|probe, _| probe_query.contains(*probe));
+    }
+    if probe_query
+        .iter()
+        .all(|(probe, _, _, is_view)| (is_view && probe != view_entity) || skies.stands(probe))
+    {
+        return;
+    }
+
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     let time_span = diagnostics.time_span(ctx.command_encoder(), "atmosphere_environment");
@@ -397,7 +488,7 @@ pub fn atmosphere_environment(
         // bevy-render-targets patch: a probe on a view is drawn from that
         // view, with its LUTs and its uniforms, not once more from every
         // other atmosphere view with theirs.
-        if is_view && probe != view_entity {
+        if (is_view && probe != view_entity) || skies.stands(probe) {
             continue;
         }
         let command_encoder = ctx.command_encoder();

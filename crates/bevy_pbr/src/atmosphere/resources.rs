@@ -711,7 +711,7 @@ pub(crate) struct AtmosphereBindGroups {
 /// samplers. Upstream makes the five bind groups again for each view each
 /// frame; none of these changes from one frame to the next unless a buffer
 /// grows or the texture cache hands out another table.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct AtmosphereBindGroupsKey {
     uniforms: [Option<BufferId>; 5],
     medium: [TextureViewId; 2],
@@ -733,6 +733,15 @@ impl AtmosphereBindGroups {
     /// bind groups of the tables bind.
     pub(crate) fn tables_key(&self) -> AtmosphereBindGroupsKey {
         self.luts_key
+    }
+
+    /// bevy-render-targets patch: the sky's light is kept. The same as one
+    /// number.
+    pub(crate) fn tables_bits(&self) -> u64 {
+        use core::hash::{BuildHasher, Hash, Hasher};
+        let mut hasher = bevy_platform::hash::FixedHasher.build_hasher();
+        self.luts_key.hash(&mut hasher);
+        hasher.finish()
     }
 }
 

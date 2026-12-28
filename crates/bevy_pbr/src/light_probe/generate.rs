@@ -138,6 +138,7 @@ impl Plugin for EnvironmentMapGenerationPlugin {
         };
 
         render_app
+            .init_resource::<SkyLightsHeld>()
             .add_systems(
                 ExtractSchedule,
                 extract_generated_environment_map_entities.after(generate_environment_map_light),
@@ -539,6 +540,47 @@ pub struct FilterCursor {
     pub next: usize,
 }
 
+/// bevy-render-targets patch: the sky's light is kept.
+///
+/// How many whole passes of the filter each cubemap drawn of the sky still
+/// needs, and what it was last drawn of (`atmosphere::environment`). The sky
+/// was drawn into its cubemap, the cubemap's levels were made and a share of
+/// them was filtered in every frame, though a sun that stands still over a
+/// camera that stays near the ground makes the same map each time. Once what
+/// the map is made of has stood still for a whole pass from its first item,
+/// nothing of it is made until something of that changes. A generated
+/// environment map that is no sky's is not in here, and is made each frame as
+/// before: whoever draws into its cubemap does not say when.
+#[derive(Resource, Default)]
+pub struct SkyLightsHeld(pub bevy_ecs::entity::EntityHashMap<SkyLightHeld>);
+
+/// One sky's cubemap ([`SkyLightsHeld`]).
+pub struct SkyLightHeld {
+    /// What it is drawn of, as bits.
+    pub made_of: Vec<u64>,
+    /// The bind groups its filter last ran with: other textures hold nothing.
+    pub filtered_into: Option<GeneratorBindGroupsKey>,
+    /// Passes of the filter to come: the one under way when something
+    /// changed, and a whole one after it.
+    pub passes: u32,
+}
+
+/// The passes a changed sky needs ([`SkyLightHeld::passes`]).
+pub const SKY_LIGHT_PASSES: u32 = 2;
+
+/// bevy-render-targets patch: the sky's light is kept. `false` makes it every
+/// frame as upstream does, for one run measured both ways.
+pub static SKY_LIGHT_IS_KEPT: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
+impl SkyLightsHeld {
+    /// Whether `probe`'s map is whole and what it is made of stands still.
+    pub fn stands(&self, probe: Entity) -> bool {
+        SKY_LIGHT_IS_KEPT.load(core::sync::atomic::Ordering::Relaxed)
+            && self.0.get(&probe).is_some_and(|held| held.passes == 0)
+    }
+}
+
 /// Stores bind groups for the environment map generation pipelines
 #[derive(Component)]
 pub struct GeneratorBindGroups {
@@ -922,7 +964,9 @@ fn create_placeholder_storage_view(render_device: &RenderDevice) -> TextureView 
 }
 
 pub fn downsampling_system(
-    query: Query<(&GeneratorBindGroups, &RenderEnvironmentMap)>,
+    query: Query<(Entity, &GeneratorBindGroups, &RenderEnvironmentMap)>,
+    // bevy-render-targets patch: the sky's light is kept
+    mut skies: ResMut<SkyLightsHeld>,
     pipeline_cache: Res<PipelineCache>,
     pipelines: Option<Res<GeneratorPipelines>>,
     mut ctx: RenderContext,
@@ -947,10 +991,28 @@ pub fn downsampling_system(
         return;
     };
 
+    // bevy-render-targets patch: the sky's light is kept. A map filtered into
+    // other textures than before is made whole in them; and where every map
+    // stands, no command encoder is asked for.
+    for (probe, bind_groups, _) in &query {
+        if let Some(held) = skies.0.get_mut(&probe)
+            && held.filtered_into != Some(bind_groups.key)
+        {
+            held.filtered_into = Some(bind_groups.key);
+            held.passes = SKY_LIGHT_PASSES;
+        }
+    }
+    if query.iter().all(|(probe, ..)| skies.stands(probe)) {
+        return;
+    }
+
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
-    for (bind_groups, env_map_light) in &query {
+    for (probe, bind_groups, env_map_light) in &query {
+        if skies.stands(probe) {
+            continue;
+        }
         // Copy base mip using compute shader with pre-built bind group
         {
             let mut compute_pass =
@@ -1022,7 +1084,9 @@ pub fn downsampling_system(
 }
 
 pub fn filtering_system(
-    mut query: Query<(&GeneratorBindGroups, &mut FilterCursor)>,
+    mut query: Query<(Entity, &GeneratorBindGroups, &mut FilterCursor)>,
+    // bevy-render-targets patch: the sky's light is kept
+    mut skies: ResMut<SkyLightsHeld>,
     pipeline_cache: Res<PipelineCache>,
     pipelines: Option<Res<GeneratorPipelines>>,
     mut ctx: RenderContext,
@@ -1039,10 +1103,17 @@ pub fn filtering_system(
         return;
     };
 
+    if query.iter().all(|(probe, ..)| skies.stands(probe)) {
+        return;
+    }
+
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
-    for (bind_groups, mut cursor) in &mut query {
+    for (probe, bind_groups, mut cursor) in &mut query {
+        if skies.stands(probe) {
+            continue;
+        }
         // A plan of another length is a new cubemap: start the pass over.
         if cursor.items != bind_groups.filter.len() {
             cursor.items = bind_groups.filter.len();
@@ -1082,6 +1153,10 @@ pub fn filtering_system(
         cursor.next += 1;
         if cursor.next >= bind_groups.filter.len() {
             cursor.next = 0;
+            // bevy-render-targets patch: the sky's light is kept
+            if let Some(held) = skies.0.get_mut(&probe) {
+                held.passes = held.passes.saturating_sub(1);
+            }
         }
     }
 }
