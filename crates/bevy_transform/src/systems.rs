@@ -55,9 +55,12 @@ pub fn sync_simple_transforms(
 ) {
     // Update changed entities.
     #[cfg(feature = "multi_threaded")]
+    // bevy-render-targets patch: a row that did not change costs a comparison, and one that did
+    // a copy: fewer than this are done here before a worker is awake.
     query
         .p0()
         .par_iter_mut()
+        .batching_strategy(bevy_ecs::batching::BatchingStrategy::new().min_batch_size(4096))
         .for_each(|(transform, mut global_transform)| {
             *global_transform = GlobalTransform::from(*transform);
         });
