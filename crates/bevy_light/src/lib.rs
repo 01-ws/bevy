@@ -10,7 +10,7 @@ use bevy_camera::{
     primitives::{Aabb, CascadesFrusta, CubemapFrusta, Frustum, Sphere},
     visibility::{
         CascadesVisibleEntities, CubemapVisibleEntities, InheritedVisibility, NoCpuCulling,
-        NoFrustumCulling, RenderLayers, ViewVisibility, VisibilityRange, VisibilitySystems,
+        NoFrustumCulling, RenderLayers, TooSmall, ViewVisibility, VisibilityRange, VisibilitySystems,
         VisibleEntities, VisibleEntityRanges, VisibleMeshEntities,
     },
     Camera, Camera3d, CameraUpdateSystems, RenderTarget, ShadowLodOrigin,
@@ -349,7 +349,7 @@ pub enum SimulationLightSystems {
 // given. Cut as Bevy cuts it (the largest table's rows over the threads of the pool), a
 // world of some thousands of meshes in many tables made fifty to a hundred tasks of a few
 // dozen rows for each light and each view, and handing them out cost more than the tests.
-const PARALLEL_CULLED_ROWS: usize = 1024;
+const PARALLEL_CULLED_ROWS: usize = 2048;
 
 /// The meshes the directional lights have found in their cascades this frame, for
 /// [`mark_dir_light_meshes_visible`] to mark as seen.
@@ -417,6 +417,8 @@ pub fn check_dir_light_mesh_visibility(
         ),
     >,
     visible_entity_ranges: Option<Res<VisibleEntityRanges>>,
+    world: bevy_ecs::world::WorldId,
+    cameras: Query<(&Camera, &GlobalTransform)>,
     defer_visible_entities_queue: Res<DirectionalLightVisibleMeshes>,
     mut view_visible_entities_queue: Local<Parallel<Vec<Vec<Entity>>>>,
 ) {
@@ -455,6 +457,12 @@ pub fn check_dir_light_mesh_visibility(
         let view_mask = maybe_view_mask.unwrap_or_default();
 
         for (view, view_frusta) in &frusta.frusta {
+            // bevy-render-targets patch: what is too small for the camera to draw casts no
+            // shadow in its picture (`TooSmall`).
+            let too_small = cameras
+                .get(*view)
+                .ok()
+                .and_then(|(camera, place)| TooSmall::new(world, *view, camera, place));
             // Resize any per-thread buffer left at a stale state from a prior frame.
             // Threads receiving no work this frame won't run the `init` closure from `par_iter`, and without this
             // their buffer might be indexed out-of-bounds during collection if the number of cascades has increased.
@@ -500,6 +508,15 @@ pub fn check_dir_light_mesh_visibility(
                     }
 
                     if let (Some(aabb), Some(transform)) = (maybe_aabb, maybe_transform) {
+                        if let Some(too_small) = &too_small
+                            && !has_no_frustum_culling
+                            && too_small.is(&Sphere {
+                                center: transform.affine().transform_point3a(aabb.center),
+                                radius: transform.radius_vec3a(aabb.half_extents),
+                            })
+                        {
+                            return;
+                        }
                         let mut visible = false;
                         for (frustum, frustum_visible_entities) in view_frusta
                             .iter()
