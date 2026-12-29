@@ -32,6 +32,7 @@ pub mod gltf;
 use bevy_light::cluster::GlobalClusterSettings;
 use bevy_render::{sync_component::SyncComponent, view::RenderShadowLodOrigin};
 pub use plain_light::PlainLight;
+pub use sky_seen::SkySeen;
 pub use contact_shadows::{
     ContactShadows, ContactShadowsBuffer, ContactShadowsPlugin, ContactShadowsUniform,
     ViewContactShadowsUniformOffset,
@@ -44,6 +45,7 @@ mod fog;
 mod light_probe;
 mod lightmap;
 pub mod plain_light;
+pub mod sky_seen;
 mod material;
 mod medium;
 mod mesh_material;
@@ -237,7 +239,7 @@ impl Plugin for PbrPlugin {
             ))
             .add_plugins((
                 decal::ForwardDecalPlugin,
-                plain_light::PlainLightPlugin,
+                (plain_light::PlainLightPlugin, sky_seen::SkySeenPlugin),
                 SyncComponentPlugin::<DirectionalLight, Self>::default(),
                 SyncComponentPlugin::<PointLight, Self>::default(),
                 SyncComponentPlugin::<SpotLight, Self>::default(),

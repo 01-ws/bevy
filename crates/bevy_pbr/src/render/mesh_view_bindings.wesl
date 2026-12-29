@@ -135,3 +135,7 @@ const VISIBILITY_RANGE_UNIFORM_BUFFER_SIZE: u32 = 64u;
 @group(1) @binding(6) var clustered_decal_textures: binding_array<texture_2d<f32>, 8u>;
 @group(1) @binding(7) var clustered_decal_sampler: sampler;
 }
+
+// mythics-engine patch: how much of the sky each place sees
+@group(1) @binding(8) var sky_seen_volume: texture_3d<f32>;
+@group(1) @binding(9) var sky_seen_sampler: sampler;

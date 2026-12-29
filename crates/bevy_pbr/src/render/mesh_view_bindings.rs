@@ -493,7 +493,15 @@ fn layout_entries(
         ));
     }
 
-    let mut binding_array_entries = DynamicBindGroupLayoutEntries::new(ShaderStages::FRAGMENT);
+    // mythics-engine patch: how much of the sky each place sees
+    let mut binding_array_entries = DynamicBindGroupLayoutEntries::new(ShaderStages::FRAGMENT)
+        .extend_with_indices((
+            (
+                8,
+                binding_types::texture_3d(TextureSampleType::Float { filterable: true }),
+            ),
+            (9, sampler(SamplerBindingType::Filtering)),
+        ));
     if layout_key.contains(MeshPipelineViewLayoutKey::ENVIRONMENT_MAP) {
         binding_array_entries = binding_array_entries.extend_with_indices((
             (0, environment_map_entries[0]),
@@ -801,6 +809,7 @@ pub fn prepare_mesh_view_bind_groups(
         area_light_luts,
         dfg_lut,
         mut kept_bind_groups,
+        sky_seen,
     ): (
         Res<DecalsBuffer>,
         Res<RenderClusteredDecals>,
@@ -810,6 +819,8 @@ pub fn prepare_mesh_view_bind_groups(
         Res<DfgLut>,
         // mythics-engine patch: the views' bind groups are kept
         bevy_ecs::system::Local<KeptMeshViewBindGroups>,
+        // mythics-engine patch: how much of the sky each place sees
+        Option<Res<crate::SkySeen>>,
     ),
     // TODO: Figure out how to reuse the memory. `BindGroupEntry` is non-send on wasm with atomics.
     #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
@@ -1036,6 +1047,16 @@ pub fn prepare_mesh_view_bind_groups(
                     .unwrap_or((&fallback_image.d2.texture_view, &fallback_image.d2.sampler));
                 entries = entries.extend_with_indices(((37, dfg_view), (38, dfg_sampler)));
             }
+
+            // mythics-engine patch: how much of the sky each place sees
+            let sky_seen_volume = sky_seen
+                .as_ref()
+                .and_then(|seen| images.get(seen.image.as_ref()?))
+                .unwrap_or(&fallback_image.d3);
+            entries_binding_array = entries_binding_array.extend_with_indices((
+                (8, &sky_seen_volume.texture_view),
+                (9, &sky_seen_volume.sampler),
+            ));
 
             let environment_map_bind_group_entries =
                 render_view_environment_maps.map(|render_view_environment_maps| {

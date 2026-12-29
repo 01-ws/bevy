@@ -156,6 +156,10 @@ pub struct LightProbesUniform {
     ///
     /// This will be 1 if the map does affect lightmapped meshes or 0 otherwise.
     view_environment_map_affects_lightmapped_mesh_diffuse: u32,
+
+    /// mythics-engine patch: where the volume of [`crate::SkySeen`] lies.
+    sky_seen_edge: Vec4,
+    sky_seen_scale: Vec4,
 }
 
 /// A GPU buffer that stores information about all light probes.
@@ -374,6 +378,8 @@ impl Plugin for LightProbePlugin {
     fn build(&self, app: &mut App) {
         load_shader_library!(app, "environment_map.wesl");
         load_shader_library!(app, "irradiance_volume.wesl");
+        // mythics-engine patch: how much of the sky each place sees
+        load_shader_library!(app, "sky_seen.wesl");
 
         app.add_plugins((
             EnvironmentMapGenerationPlugin,
@@ -480,11 +486,18 @@ fn upload_light_probes(
     )>,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
+    // mythics-engine patch: how much of the sky each place sees
+    sky_seen: Option<Res<crate::SkySeen>>,
+    images: Res<RenderAssets<GpuImage>>,
 ) {
     // If there are no views, bail.
     if views.is_empty() {
         return;
     }
+    let [sky_seen_edge, sky_seen_scale] = sky_seen.map_or([Vec4::ZERO; 2], |seen| {
+        let size = seen.image.as_ref().and_then(|image| images.get(image)).map(|image| image.texture_descriptor.size);
+        seen.placed(size.map(|size| Vec3::new(size.width as f32, size.height as f32, size.depth_or_array_layers as f32)))
+    });
 
     // Initialize the uniform buffer writer.
     let Some(mut writer) =
@@ -540,6 +553,8 @@ fn upload_light_probes(
                 Some(view_light_probe_info) => view_light_probe_info.rotation.inverse().into(),
                 None => Quat::IDENTITY.into(),
             },
+            sky_seen_edge,
+            sky_seen_scale,
         };
 
         // Add any environment maps that [`gather_light_probes`] found to the
@@ -581,6 +596,8 @@ impl Default for LightProbesUniform {
             intensity_for_view: 1.0,
             view_environment_map_affects_lightmapped_mesh_diffuse: 1,
             view_rotation: Quat::IDENTITY.into(),
+            sky_seen_edge: Vec4::ZERO,
+            sky_seen_scale: Vec4::ZERO,
         }
     }
 }

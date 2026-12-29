@@ -184,6 +184,11 @@ struct LightProbes {
     /// Whether the environment map attached to the view affects the diffuse
     /// lighting for lightmapped meshes.
     view_environment_map_affects_lightmapped_mesh_diffuse: u32,
+    /// mythics-engine patch: where the volume of how much of the sky is seen
+    /// lies: its edge and the least share, and over the edge's distance to the
+    /// texture's coordinates, with 1 where there is a volume.
+    sky_seen_edge: vec4<f32>,
+    sky_seen_scale: vec4<f32>,
 };
 
 /// Settings for screen space reflections.

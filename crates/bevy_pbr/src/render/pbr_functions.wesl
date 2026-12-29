@@ -25,6 +25,7 @@ import bevy_render::maths::{E, PI, powsafe};
 
 @if(STANDARD_MATERIAL_SPECULAR_TRANSMISSION) import package::transmission;
 
+import package::light_probe::sky_seen::{sky_seen, sent_back_light};
 @if(IRRADIANCE_VOLUME) import package::light_probe::irradiance_volume;
 
 @if(MESHLET_MESH_MATERIAL_PASS) import package::meshlet::visibility_buffer_resolve::VertexOutput;
@@ -425,7 +426,12 @@ fn apply_plain_lighting(
     var occlusion = vec3<f32>(1.0);
     @if(SCREEN_SPACE_AMBIENT_OCCLUSION)
     occlusion = in.diffuse_occlusion;
-    var indirect_light = vec3<f32>(0.0);
+    // mythics-engine patch: how much of the sky this place sees
+    let seen = sky_seen(P, N);
+    let bounced = sent_back_light(N, seen) * base.rgb * occlusion;
+    @if(!LIGHTMAP && !IRRADIANCE_VOLUME)
+    occlusion *= seen;
+    var indirect_light = bounced;
 @if(LIGHTMAP) {
     indirect_light += in.lightmap_light * base.rgb;
 }
@@ -468,8 +474,11 @@ fn apply_pbr_lighting(
 
     let specular_transmissive_color = specular_transmission * in.material.base_color.rgb;
 
-    let diffuse_occlusion = in.diffuse_occlusion;
-    let specular_occlusion = in.specular_occlusion;
+    // mythics-engine patch: how much of the sky this place sees, by the way it
+    // looks for what it scatters and by the way it mirrors for the rest.
+    let seen = sky_seen(in.world_position.xyz, in.N);
+    let diffuse_occlusion = in.diffuse_occlusion * seen;
+    let specular_occlusion = in.specular_occlusion * sky_seen(in.world_position.xyz, reflect(-in.V, in.N));
 
     // Neubelt and Pettineo 2013, "Crafting a Next-gen Material Pipeline for The Order: 1886"
     let NdotV = max(dot(in.N, in.V), 0.0001);
@@ -817,7 +826,8 @@ fn apply_pbr_lighting(
     // any more diffuse indirect light. This avoids double-counting if, for
     // example, both lightmaps and irradiance volumes are present.
 
-    var indirect_light = vec3(0.0f);
+    // mythics-engine patch: what the sunlit ground and walls send back
+    var indirect_light = sent_back_light(in.N, seen) * diffuse_color * in.diffuse_occlusion;
     var found_diffuse_indirect = false;
 
 @if(LIGHTMAP) {
