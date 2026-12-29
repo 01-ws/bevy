@@ -23,7 +23,7 @@ use super::{
     GpuAtmosphereSettings,
 };
 
-/// bevy-render-targets patch: the sky's fixed tables are kept.
+/// mythics-engine patch: the sky's fixed tables are kept.
 ///
 /// Of the four tables the pass makes each frame, two are made of nothing a
 /// frame changes: transmittance and multiscattering read the atmosphere, its
@@ -36,7 +36,7 @@ use super::{
 pub static FIXED_SKY_TABLES_ARE_KEPT: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(true);
 
-/// bevy-render-targets patch: the sky-view table is kept while the sky is the same.
+/// mythics-engine patch: the sky-view table is kept while the sky is the same.
 ///
 /// It holds the sky by direction, and not by where the camera looks, so it changes with the
 /// air, the suns and the place the camera stands at ([`super::environment::sky_made_of`]).
@@ -123,7 +123,7 @@ pub fn atmosphere_luts(
         compute_pass.dispatch_workgroups(workgroups_x, workgroups_y, 1);
     }
 
-    // bevy-render-targets patch: the sky's fixed tables are kept.
+    // mythics-engine patch: the sky's fixed tables are kept.
     let fixed_key = FixedSkyTablesKey {
         bound: bind_groups.tables_key(),
         atmosphere: [
@@ -195,7 +195,7 @@ pub fn atmosphere_luts(
 
     // Sky View LUT
 
-    // bevy-render-targets patch: the sky-view table is kept while the sky is the same. It is
+    // mythics-engine patch: the sky-view table is kept while the sky is the same. It is
     // made of the fixed tables too: with those anew it is made anew.
     let table = bind_groups.tables_key().sky_view_table();
     let sky = super::environment::sky_made_of(
@@ -258,7 +258,7 @@ pub fn render_sky(
         &ViewLightsUniformOffset,
         &RenderSkyPipelineId,
         Option<&MainPassResolutionOverride>,
-        // bevy-render-targets patch: the sky once a pixel on a multisampled view.
+        // mythics-engine patch: the sky once a pixel on a multisampled view.
         &ViewDepthStencilTexture,
     )>,
     pipeline_cache: Res<PipelineCache>,
@@ -278,7 +278,7 @@ pub fn render_sky(
         view_depth,
     ) = view.into_inner();
 
-    // bevy-render-targets patch: the sky once a pixel on a multisampled
+    // mythics-engine patch: the sky once a pixel on a multisampled
     // view. One draw of every sample, or two that share the pass: the
     // samples that are sky, then those that hold a thing.
     let pipelines = match (render_sky_pipeline_id.whole, render_sky_pipeline_id.parts) {
@@ -303,9 +303,9 @@ pub fn render_sky(
 
     let mut render_sky_pass = command_encoder.begin_render_pass(&RenderPassDescriptor {
         label: Some("render_sky"),
-        // bevy-render-targets patch: the multisampled picture is resolved once.
+        // mythics-engine patch: the multisampled picture is resolved once.
         color_attachments: &[Some(view_target.get_color_attachment_resolved_later())],
-        // bevy-render-targets patch: the sky once a pixel on a multisampled
+        // mythics-engine patch: the sky once a pixel on a multisampled
         // view. The view's depth, read and not written (the pass reads it as
         // a texture too), so that each of the two draws reaches only its own
         // samples.
@@ -328,7 +328,7 @@ pub fn render_sky(
             viewport.physical_position.y as f32,
             viewport.physical_size.x as f32,
             viewport.physical_size.y as f32,
-            // bevy-render-targets patch: the sky once a pixel on a
+            // mythics-engine patch: the sky once a pixel on a
             // multisampled view. The two draws are told apart at depth 0,
             // wherever the camera's viewport would put the triangle.
             if once_a_pixel { 0.0 } else { viewport.depth.start },

@@ -84,7 +84,7 @@ impl Plugin for TexturePlugin {
     }
 }
 
-/// bevy-render-targets patch: makes the default sampler again when the most anisotropy has
+/// mythics-engine patch: makes the default sampler again when the most anisotropy has
 /// changed, for the textures loaded from then on.
 fn remake_default_sampler(
     mut made_with: Local<Option<u16>>,

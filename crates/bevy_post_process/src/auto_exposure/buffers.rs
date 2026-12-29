@@ -19,9 +19,9 @@ pub(super) struct AutoExposureBuffers {
 pub(super) struct AutoExposureBuffer {
     pub(super) state: StorageBuffer<f32>,
     pub(super) settings: UniformBuffer<AutoExposureUniform>,
-    // bevy-render-targets patch: what the shader metered this frame (its `Metered`).
+    // mythics-engine patch: what the shader metered this frame (its `Metered`).
     pub(super) metered: Buffer,
-    // bevy-render-targets patch: `state` and `metered` are copied here (`READBACK_SIZE`)
+    // mythics-engine patch: `state` and `metered` are copied here (`READBACK_SIZE`)
     // and read back for `AutoExposureReadings`; `readback_state` is one of the `READBACK_*`.
     pub(super) readback: Buffer,
     pub(super) readback_state: Arc<AtomicU8>,
@@ -34,9 +34,9 @@ pub(super) const READBACK_IDLE: u8 = 0;
 pub(super) const READBACK_COPIED: u8 = 1;
 pub(super) const READBACK_MAPPING: u8 = 2;
 
-/// bevy-render-targets patch: the size of the shader's `Metered` (four 4-byte fields).
+/// mythics-engine patch: the size of the shader's `Metered` (four 4-byte fields).
 pub(super) const METERED_SIZE: u64 = 16;
-/// bevy-render-targets patch: the read-back holds the state (an `f32`), then `Metered`.
+/// mythics-engine patch: the read-back holds the state (an `f32`), then `Metered`.
 pub(super) const READBACK_SIZE: u64 = 4 + METERED_SIZE;
 
 #[derive(Resource)]
@@ -56,7 +56,7 @@ pub(super) fn extract_buffers(
             .iter()
             .map(|(entity, camera, settings)| (entity, camera, settings.clone()))
             .collect(),
-        // bevy-render-targets patch: the buffers are kept by render entity, and
+        // mythics-engine patch: the buffers are kept by render entity, and
         // `RemovedComponents` gives main-world entities: upstream removed
         // nothing, and auto exposure went on after `AutoExposure` was taken
         // off the camera. A camera that was despawned has no render entity
@@ -100,12 +100,12 @@ pub(super) fn prepare_buffers(
             }
             Entry::Vacant(entry) => {
                 let mut state = StorageBuffer::from(initial_state);
-                // bevy-render-targets patch: copied out for the read-back.
+                // mythics-engine patch: copied out for the read-back.
                 state.add_usages(BufferUsages::COPY_SRC);
                 let value = entry.insert(AutoExposureBuffer {
                     state,
                     settings: UniformBuffer::from(settings),
-                    // bevy-render-targets patch: written by the shader, copied out.
+                    // mythics-engine patch: written by the shader, copied out.
                     metered: device.create_buffer(&BufferDescriptor {
                         label: Some("auto exposure metered"),
                         size: METERED_SIZE,
@@ -133,7 +133,7 @@ pub(super) fn prepare_buffers(
     }
 }
 
-// bevy-render-targets patch: the removal reaches the render entity's buffer.
+// mythics-engine patch: the removal reaches the render entity's buffer.
 #[cfg(test)]
 mod tests {
     use super::*;

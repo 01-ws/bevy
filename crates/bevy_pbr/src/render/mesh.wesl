@@ -10,7 +10,7 @@ import package::render::{
 @if(MORPH_TARGETS)
 /// The instance_index parameter must match vertex_in.instance_index. This is a work around for a wgpu dx12 bug.
 /// See https://github.com/gfx-rs/naga/issues/2416
-/// bevy-render-targets patch (CHALLENGES P18): `index` must be the entry point's own
+/// mythics-engine patch (CHALLENGES P18): `index` must be the entry point's own
 /// `vertex_no_morph.index`. naga's HLSL adds the draw's base vertex to `@builtin(vertex_index)`
 /// only where the entry point reads it; in a struct handed to another function (as
 /// `decompress_vertex` keeps it in `vertex_in.index`) it is Direct3D's `SV_VertexID`, without

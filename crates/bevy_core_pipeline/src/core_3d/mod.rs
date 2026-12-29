@@ -168,7 +168,7 @@ impl Plugin for Core3dPlugin {
                     (main_opaque_pass_3d, main_transparent_pass_3d)
                         .chain()
                         .in_set(Core3dSystems::MainPass),
-                    // bevy-render-targets patch: the multisampled picture is resolved once.
+                    // mythics-engine patch: the multisampled picture is resolved once.
                     resolve_main_pass_3d
                         .after(main_transparent_pass_3d)
                         .in_set(Core3dSystems::MainPass),
@@ -667,7 +667,7 @@ pub fn extract_camera_prepass_phase(
             camera_commands.remove::<DepthPrepassDoubleBuffer>();
         }
 
-        // bevy-render-targets patch: said here once a frame, for all that reads it.
+        // mythics-engine patch: said here once a frame, for all that reads it.
         if depth_prepass_shared
             && depth_prepass
             && !deferred_prepass
@@ -867,7 +867,7 @@ pub fn prepare_prepass_textures(
 
         let size = physical_target_size.to_extents();
 
-        // bevy-render-targets patch: the depth the view is drawn with, where it is shared.
+        // mythics-engine patch: the depth the view is drawn with, where it is shared.
         let shared_depth = view_depth.filter(|depth| depth.read_after_the_prepass);
         let cached_depth_texture1 = (depth_prepass && shared_depth.is_none()).then(|| {
             depth_textures1

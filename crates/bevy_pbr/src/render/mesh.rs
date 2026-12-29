@@ -1,4 +1,5 @@
 use crate::contact_shadows::ContactShadows;
+use crate::plain_light::PlainLight;
 use crate::{resources::prepare_atmosphere_buffers, skin::skin_uniforms_from_world};
 use alloc::sync::Arc;
 use bevy_asset::uuid::Uuid;
@@ -390,6 +391,7 @@ pub fn check_views_need_specialization(
             Has<ExtractedAtmosphere>,
             Has<ScreenSpaceReflectionsUniform>,
             Has<ContactShadows>,
+            Has<PlainLight>,
         ),
     )>,
     mut seen_views: Local<HashSet<RetainedViewEntity>>,
@@ -415,7 +417,7 @@ pub fn check_views_need_specialization(
         projection,
         distance_fog,
         (has_environment_maps, has_irradiance_volumes),
-        (has_oit, has_atmosphere, has_ssr, has_contact_shadows),
+        (has_oit, has_atmosphere, has_ssr, has_contact_shadows, plain_light),
     ) in views.iter_mut()
     {
         seen_views.insert(view.retained_view_entity);
@@ -469,6 +471,10 @@ pub fn check_views_need_specialization(
 
         if has_contact_shadows {
             view_key |= MeshPipelineKey::CONTACT_SHADOWS;
+        }
+
+        if plain_light {
+            view_key |= MeshPipelineKey::PLAIN_LIGHT;
         }
 
         if view.invert_culling {
@@ -1689,7 +1695,7 @@ impl MeshCullingData {
         while mesh_culling_data_buffer.len() < instance_data_index + 1 {
             mesh_culling_data_buffer.push(MeshCullingData::default());
         }
-        // bevy-render-targets patch: a mesh instance that is updated has the
+        // mythics-engine patch: a mesh instance that is updated has the
         // bounding box it had, far more often than not (it moved, or its
         // material changed), and setting it again had the culling data
         // buffer uploaded for it every frame anything moved.
@@ -1701,15 +1707,15 @@ impl MeshCullingData {
     }
 }
 
-/// bevy-render-targets patch: whether a mesh instance's culling data is left
+/// mythics-engine patch: whether a mesh instance's culling data is left
 /// alone when it is set to what it already is.
 ///
-/// `BRT_MESH_CULLING_DATA=always` in the environment gives upstream's set of
+/// `MYTHICS_MESH_CULLING_DATA=always` in the environment gives upstream's set of
 /// it at every update, to compare in one build.
 fn mesh_culling_data_set_only_when_changed() -> bool {
     static ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     !*ALWAYS.get_or_init(|| {
-        std::env::var_os("BRT_MESH_CULLING_DATA").is_some_and(|value| value == "always")
+        std::env::var_os("MYTHICS_MESH_CULLING_DATA").is_some_and(|value| value == "always")
     })
 }
 
@@ -1975,7 +1981,7 @@ type GpuMeshExtractionQuery = (
     Option<Read<RenderLayers>>,
 );
 
-/// bevy-render-targets patch: the fewest meshes [`extract_meshes_for_gpu_building`]
+/// mythics-engine patch: the fewest meshes [`extract_meshes_for_gpu_building`]
 /// hands to one task of the pool. A mesh that did not change costs some tens of
 /// nanoseconds to pass over; one that did, some hundreds to extract. A task
 /// costs microseconds to hand to another thread, so fewer than this to a task
@@ -2115,7 +2121,7 @@ pub fn extract_meshes_for_gpu_building(
     // Find all meshes that have changed, and record information needed to
     // construct the `MeshInputUniform` for them.
     //
-    // bevy-render-targets patch: at least `EXTRACT_MESHES_MIN_BATCH` meshes to
+    // mythics-engine patch: at least `EXTRACT_MESHES_MIN_BATCH` meshes to
     // a task. Left to itself the query cuts its largest table into as many
     // pieces as the pool has threads, and gathers the smaller tables into
     // pieces of that size: for 1,850 meshes on twelve threads, between a dozen
@@ -2743,7 +2749,7 @@ pub fn collect_meshes_for_gpu_building(
 
                                 current_input_buffer
                                     .set(current_uniform_index, prepared.mesh_input_uniform);
-                                // bevy-render-targets patch: as in
+                                // mythics-engine patch: as in
                                 // `MeshCullingData::update`.
                                 if mesh_culling_data_set_only_when_changed() {
                                     mesh_culling_data_buffer.set_if_bytes_changed(
@@ -3190,9 +3196,11 @@ bitflags::bitflags! {
         const INVERT_CULLING                    = 1 << 22;
         const PREPASS_READS_MATERIAL            = 1 << 23;
         const CONTACT_SHADOWS                   = 1 << 24;
-        // bevy-render-targets patch: the prepass's depth is the view's own; none is written.
+        // mythics-engine patch: the prepass's depth is the view's own; none is written.
         const DEPTH_PREPASS_SHARED              = 1 << 25;
-        const LAST_FLAG                         = Self::DEPTH_PREPASS_SHARED.bits();
+        // mythics-engine patch: see `PlainLight`.
+        const PLAIN_LIGHT                       = 1 << 26;
+        const LAST_FLAG                         = Self::PLAIN_LIGHT.bits();
 
         const ALL_PREPASS_BITS                  = Self::DEPTH_PREPASS.bits()
                                                 | Self::NORMAL_PREPASS.bits()
@@ -3579,6 +3587,10 @@ impl SpecializedMeshPipeline for MeshPipeline {
 
         if key.contains(MeshPipelineKey::CONTACT_SHADOWS) {
             shader_defs.push("CONTACT_SHADOWS".into());
+        }
+
+        if key.contains(MeshPipelineKey::PLAIN_LIGHT) {
+            shader_defs.push("PLAIN_LIGHT".into());
         }
 
         if key.contains(MeshPipelineKey::OIT_ENABLED) {

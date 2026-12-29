@@ -143,6 +143,12 @@ impl Plugin for WireframePlugin {
             .resource_mut::<MeshAllocatorSettings>()
             .extra_buffer_usages |= BufferUsages::STORAGE;
 
+        // mythics-engine patch: the multisampled picture is not written
+        // out where nobody reads it. The lines are drawn into the samples
+        // after the main pass, so they are kept.
+        bevy_render::texture::SAMPLES_ARE_KEPT_AFTER_THE_MAIN_PASS
+            .store(true, core::sync::atomic::Ordering::Relaxed);
+
         render_app
             .init_gpu_resource::<SpecializedWireframePipelineCache>()
             .init_resource::<DrawFunctions<Wireframe3d>>()
@@ -1524,7 +1530,7 @@ pub fn specialize_wireframes(
                 continue;
             };
             let Some(mesh) = render_meshes.get(mesh_instance.mesh_asset_id()) else {
-                // bevy-render-targets patch: retry specialization once the mesh is ready
+                // mythics-engine patch: retry specialization once the mesh is ready
                 // (bevyengine/bevy#25815, merged after 0.20.1). Skipped without a retry, an
                 // entity whose mesh was held back (RenderAssetBytesPerFrame) was never drawn.
                 view_pending_wireframe_queues

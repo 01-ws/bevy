@@ -95,7 +95,7 @@ pub struct GltfMaterial {
     /// The [index of refraction](https://en.wikipedia.org/wiki/Refractive_index) of the material.
     pub ior: f32,
 
-    /// bevy-render-targets patch: how much of the light on its back comes through a thin sheet
+    /// mythics-engine patch: how much of the light on its back comes through a thin sheet
     /// (`KHR_materials_diffuse_transmission`).
     pub diffuse_transmission: f32,
 

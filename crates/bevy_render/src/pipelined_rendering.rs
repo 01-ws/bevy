@@ -21,7 +21,7 @@ use crate::RenderApp;
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, AppLabel, Default)]
 pub struct RenderExtractApp;
 
-/// bevy-render-targets patch: the two threads wait awake for a moment.
+/// mythics-engine patch: the two threads wait awake for a moment.
 ///
 /// The main thread and the render thread hand the render world to and fro once
 /// a frame, and whichever came first slept until the other was done. Going to
@@ -39,10 +39,10 @@ struct Awake {
     last_was_short: bool,
 }
 
-/// bevy-render-targets patch: how long a thread waits awake.
+/// mythics-engine patch: how long a thread waits awake.
 const LONGEST_AWAKE: core::time::Duration = core::time::Duration::from_micros(200);
 
-/// bevy-render-targets patch: `false` has both threads sleep at once, as
+/// mythics-engine patch: `false` has both threads sleep at once, as
 /// upstream does, for one run measured both ways.
 pub static THREADS_WAIT_AWAKE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(true);
@@ -96,7 +96,7 @@ pub struct RenderAppChannels {
     app_to_render_sender: Sender<SubApp>,
     render_to_app_receiver: Receiver<SubApp>,
     render_app_in_render_thread: bool,
-    /// bevy-render-targets patch: the two threads wait awake for a moment.
+    /// mythics-engine patch: the two threads wait awake for a moment.
     awake: Awake,
     /// Pumped during shutdown so the render app's main-thread tasks can finish.
     main_thread_executor: MainThreadExecutor,
@@ -257,7 +257,7 @@ impl Plugin for PipelinedRenderingPlugin {
                 let _span = bevy_log::info_span!("render thread").entered();
 
                 let compute_task_pool = ComputeTaskPool::get();
-                // bevy-render-targets patch: the two threads wait awake for a moment.
+                // mythics-engine patch: the two threads wait awake for a moment.
                 let mut awake = Awake::default();
                 loop {
                     let since = bevy_platform::time::Instant::now();
@@ -301,7 +301,7 @@ fn renderer_extract(app_world: &mut World, _world: &mut World) {
         world.resource_scope(|world, mut render_channels: Mut<RenderAppChannels>| {
             // we use a scope here to run any main thread tasks that the render world still needs to run
             // while we wait for the render world to be received.
-            // bevy-render-targets patch: the two threads wait awake for a moment, and those
+            // mythics-engine patch: the two threads wait awake for a moment, and those
             // tasks are run meanwhile.
             let since = bevy_platform::time::Instant::now();
             let ticker = main_thread_executor.0.ticker();

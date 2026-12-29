@@ -59,7 +59,7 @@ struct DepthOfFieldParams {
     /// Padding.
     pad_a: u32,
 
-    /// bevy-render-targets patch (CHALLENGES P19): how large the picture the
+    /// mythics-engine patch (CHALLENGES P19): how large the picture the
     /// world was drawn as is, as a share of the picture this pass blurs. 1,
     /// but for a view with a `MainPassResolutionOverride`.
     depth_share: vec2<f32>,
@@ -122,7 +122,7 @@ fn calculate_circle_of_confusion(in_frag_coord: vec4<f32>) -> f32 {
 
     // Sample the depth.
     //
-    // bevy-render-targets patch (CHALLENGES P19): under an upscaler
+    // mythics-engine patch (CHALLENGES P19): under an upscaler
     // (`MainPassResolutionOverride`) the world and its depth are drawn into
     // the top-left corner of the view's textures, and this pass runs on the
     // upscaled picture. The fragment's own coordinate is a pixel of that

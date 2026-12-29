@@ -55,7 +55,7 @@ pub struct AtmosphereProbeTextures {
 #[derive(Component)]
 pub struct AtmosphereProbeBindGroups {
     pub environment: BindGroup,
-    /// bevy-render-targets patch: the sky's bind groups are kept. The five
+    /// mythics-engine patch: the sky's bind groups are kept. The five
     /// uniform buffers, the four tables, the sampler and the cubemap this one
     /// was made from.
     key: (
@@ -67,7 +67,7 @@ pub struct AtmosphereProbeBindGroups {
 }
 
 impl AtmosphereProbeBindGroups {
-    /// bevy-render-targets patch: the sky's light is kept. Which textures and
+    /// mythics-engine patch: the sky's light is kept. Which textures and
     /// buffers it binds, as bits.
     fn bits(&self) -> impl Iterator<Item = u64> {
         use core::hash::{BuildHasher, Hash, Hasher};
@@ -77,7 +77,7 @@ impl AtmosphereProbeBindGroups {
     }
 }
 
-/// bevy-render-targets patch: the sky's light is kept.
+/// mythics-engine patch: the sky's light is kept.
 ///
 /// All that the sky's cubemap is drawn of, as bits: the atmosphere, its
 /// settings and tables, the device, the suns, how bright the view is exposed,
@@ -172,7 +172,7 @@ pub(super) fn prepare_atmosphere_probe_bind_groups(
         (
             Entity,
             &AtmosphereProbeTextures,
-            // bevy-render-targets patch: the sky's bind groups are kept
+            // mythics-engine patch: the sky's bind groups are kept
             Option<&AtmosphereProbeBindGroups>,
         ),
         With<AtmosphereEnvironmentMap>,
@@ -188,7 +188,7 @@ pub(super) fn prepare_atmosphere_probe_bind_groups(
     pipeline_cache: Res<PipelineCache>,
     mut commands: Commands,
 ) {
-    // bevy-render-targets patch: the sky's bind groups are kept. Upstream
+    // mythics-engine patch: the sky's bind groups are kept. Upstream
     // makes each probe's again each frame.
     let kept_from_frame_to_frame = crate::resources::ATMOSPHERE_BIND_GROUPS_ARE_KEPT
         .load(core::sync::atomic::Ordering::Relaxed);
@@ -256,7 +256,7 @@ pub(super) fn prepare_probe_textures(
     mut commands: Commands,
 ) {
     for (probe, render_env_map, own, is_view, held) in &probes {
-        // bevy-render-targets patch: a probe on a view borrows that view's
+        // mythics-engine patch: a probe on a view borrows that view's
         // own LUTs. Upstream borrows those of the first atmosphere view there
         // is, once, for good; where that is another camera, and one that is
         // not drawing (its LUTs are never written), the sky light is black
@@ -271,7 +271,7 @@ pub(super) fn prepare_probe_textures(
                 None => continue,
             },
         };
-        // bevy-render-targets patch: the LUTs are borrowed again when the
+        // mythics-engine patch: the LUTs are borrowed again when the
         // view's are no longer the ones held. Upstream borrows them once. A
         // view's LUTs come from the texture cache, which frees a texture
         // nobody asked for in three frames and hands out a new one the next
@@ -431,7 +431,7 @@ pub fn atmosphere_environment(
     )>,
     pipeline_cache: Res<PipelineCache>,
     pipelines: Res<AtmosphereProbePipeline>,
-    // bevy-render-targets patch: the sky's light is kept
+    // mythics-engine patch: the sky's light is kept
     tables: Res<crate::resources::AtmosphereLutPipelines>,
     made_of: Query<(
         &GpuAtmosphere,
@@ -457,7 +457,7 @@ pub fn atmosphere_environment(
         lights_uniforms_offset,
     ) = view.into_inner();
 
-    // bevy-render-targets patch: the sky's light is kept. What the sky over
+    // mythics-engine patch: the sky's light is kept. What the sky over
     // this view is made of, against what each of its cubemaps was drawn of.
     if let Ok((atmosphere, settings, bind_groups, seen_from)) = made_of.get(view_entity) {
         let mut sky = sky_made_of(8.0, atmosphere, settings, bind_groups, seen_from, &suns);
@@ -488,7 +488,7 @@ pub fn atmosphere_environment(
                 held.passes = crate::generate::SKY_LIGHT_PASSES;
             }
         }
-        skies.0.retain(|probe, _| probe_query.contains(*probe));
+        skies.0.retain(|probe, held| held.a_picture() || probe_query.contains(*probe));
     }
     if probe_query
         .iter()
@@ -502,7 +502,7 @@ pub fn atmosphere_environment(
     let time_span = diagnostics.time_span(ctx.command_encoder(), "atmosphere_environment");
 
     for (probe, bind_groups, env_map_light, is_view) in probe_query.iter() {
-        // bevy-render-targets patch: a probe on a view is drawn from that
+        // mythics-engine patch: a probe on a view is drawn from that
         // view, with its LUTs and its uniforms, not once more from every
         // other atmosphere view with theirs.
         if (is_view && probe != view_entity) || skies.stands(probe) {

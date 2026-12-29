@@ -189,11 +189,11 @@ impl RenderResources {
     ) {
         let RenderResources(device, queue, adapter_info, render_adapter, instance, ..) = self;
 
-        // bevy-render-targets patch: the render world stays when Bevy recovers
+        // mythics-engine patch: the render world stays when Bevy recovers
         // with another device, and what a carried crate keeps from frame to
         // frame is of the device before (`mythics_patches::devices_made`).
         mythics_patches::device_made();
-        // bevy-render-targets patch: scene colour in 32 bits needs this.
+        // mythics-engine patch: scene colour in 32 bits needs this.
         crate::camera::RG11B10_IS_RENDERABLE.store(
             device.features().contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE),
             core::sync::atomic::Ordering::Relaxed,

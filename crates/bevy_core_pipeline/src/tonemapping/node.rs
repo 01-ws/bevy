@@ -17,7 +17,7 @@ use bevy_render::{
 use super::{get_lut_bindings, Tonemapping};
 
 /// Cached bind group state for tonemapping.
-// bevy-render-targets patch: up to four bind groups are kept. Upstream kept
+// mythics-engine patch: up to four bind groups are kept. Upstream kept
 // one. The source is one of the view's two main textures by turns, and which
 // one a frame starts on carries over from the frame before, so with an odd
 // number of post-process writes a frame the source was the other texture every

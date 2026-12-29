@@ -731,7 +731,7 @@ pub fn sync_diagnostics(mutex: Res<RenderDiagnosticsMutex>, mut store: ResMut<Di
 
     let time = Instant::now();
 
-    // bevy-render-targets patch: a span that ran more than once in the frame is one
+    // mythics-engine patch: a span that ran more than once in the frame is one
     // measurement, the sum, with how many times it ran beside it (`.../runs`).
     //
     // Every view runs the same passes under the same names: a frame of a camera, a mirror

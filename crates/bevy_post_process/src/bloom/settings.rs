@@ -221,7 +221,7 @@ pub enum BloomCompositeMode {
 }
 
 impl SyncComponent<RenderApp> for Bloom {
-    // bevy-render-targets patch: the texture and its bind groups go with the component; they
+    // mythics-engine patch: the texture and its bind groups go with the component; they
     // stayed on the view after bloom was switched off.
     type Target = (
         Self,

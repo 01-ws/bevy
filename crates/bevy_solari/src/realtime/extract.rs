@@ -7,7 +7,7 @@ use bevy_ecs::{
 use bevy_pbr::deferred::SkipDeferredLighting;
 use bevy_render::{sync_world::RenderEntity, MainWorld};
 
-// bevy-render-targets patch: the query over the main world is kept from one frame to the
+// mythics-engine patch: the query over the main world is kept from one frame to the
 // next. `World::query` built a new one every frame, matching every archetype of the main
 // world again, whether or not any camera has `SolariLighting`.
 pub fn extract_solari_lighting(

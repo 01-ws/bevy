@@ -38,7 +38,7 @@ pub struct SingleThreadedExecutor {
     unapplied_systems: FixedBitSet,
     /// Setting when true applies deferred system buffers after all systems have run
     apply_final_deferred: bool,
-    /// bevy-render-targets patch: what a system is, is asked once.
+    /// mythics-engine patch: what a system is, is asked once.
     ///
     /// The systems that are sync points, the ones with buffers to apply, and
     /// the ones nothing decides about: no condition of their own and no set
@@ -59,7 +59,7 @@ impl SystemExecutor for SingleThreadedExecutor {
         self.evaluated_sets = FixedBitSet::with_capacity(set_count);
         self.completed_systems = FixedBitSet::with_capacity(sys_count);
         self.unapplied_systems = FixedBitSet::with_capacity(sys_count);
-        // bevy-render-targets patch: what a system is, is asked once.
+        // mythics-engine patch: what a system is, is asked once.
         self.sync_points = FixedBitSet::with_capacity(sys_count);
         self.with_buffers = FixedBitSet::with_capacity(sys_count);
         self.unconditional = FixedBitSet::with_capacity(sys_count);
@@ -99,10 +99,10 @@ impl SystemExecutor for SingleThreadedExecutor {
         for system_index in 0..schedule.systems.len() {
             let system = &mut schedule.systems[system_index].system;
 
-            // bevy-render-targets patch: a system nothing decides about runs.
+            // mythics-engine patch: a system nothing decides about runs.
             let mut should_run = !self.completed_systems.contains(system_index);
             if !self.unconditional.contains(system_index) {
-            // bevy-render-targets patch: the name is made where the span is.
+            // mythics-engine patch: the name is made where the span is.
             // Upstream made it, a copy of the system's, for every system in
             // every run, whether or not anybody listened.
             #[cfg(feature = "trace")]

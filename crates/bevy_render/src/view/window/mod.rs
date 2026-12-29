@@ -51,13 +51,13 @@ impl Plugin for WindowRenderPlugin {
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
-                // bevy-render-targets patch: a picture is shown from a thread of its own.
+                // mythics-engine patch: a picture is shown from a thread of its own.
                 .init_resource::<Presenter>()
                 .add_systems(ExtractSchedule, extract_windows.before(extract_cameras))
                 .add_systems(Render, prepare_windows.in_set(RenderSystems::PrepareViews));
 
             let create_surfaces = create_surfaces.run_if(need_surface_configuration);
-            // bevy-render-targets patch: a window of Apple's is touched on the main thread
+            // mythics-engine patch: a window of Apple's is touched on the main thread
             // alone. `Render` runs on the render thread, and hands such a system over only
             // where its executor is Bevy's many-threaded one; the extraction is on the main
             // thread whatever runs it. A new window has its surface a frame later for it.
@@ -116,7 +116,7 @@ impl ExtractedWindow {
         self.present_by(queue, None);
     }
 
-    /// bevy-render-targets patch: a picture is shown from a thread of its own.
+    /// mythics-engine patch: a picture is shown from a thread of its own.
     /// [`present`](Self::present), by `presenter` where there is one.
     pub fn present_by(&mut self, queue: &RenderQueue, presenter: Option<&Presenter>) {
         if let Some(surface_texture) = self.swap_chain_texture.take() {
@@ -132,13 +132,13 @@ impl ExtractedWindow {
     }
 }
 
-/// bevy-render-targets patch: a picture is shown from a thread of its own.
+/// mythics-engine patch: a picture is shown from a thread of its own.
 /// `false` shows it from the render thread, as upstream does, for one run
 /// measured both ways.
 pub static PICTURES_ARE_SHOWN_FROM_THEIR_OWN_THREAD: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(true);
 
-/// bevy-render-targets patch: a picture is shown from a thread of its own.
+/// mythics-engine patch: a picture is shown from a thread of its own.
 ///
 /// Handing a finished picture to the display is a call into the driver and
 /// the system that took the render thread 0.3 ms a frame under DirectX 12 and
@@ -197,7 +197,7 @@ impl Default for Presenter {
     }
 }
 
-/// bevy-render-targets patch: a picture is shown from a thread of its own.
+/// mythics-engine patch: a picture is shown from a thread of its own.
 ///
 /// The last frame's picture is shown before anything of the next is done: a
 /// window's surface may be taken over, configured or dropped by whoever comes
@@ -295,7 +295,7 @@ fn extract_windows(
 
         extracted_window.size_changed = new_width != extracted_window.physical_width
             || new_height != extracted_window.physical_height;
-        // bevy-render-targets patch: a window's frame latency can be changed while it is open.
+        // mythics-engine patch: a window's frame latency can be changed while it is open.
         // Upstream reads it once, when the window gets its swapchain.
         extracted_window.present_mode_changed = window.present_mode != extracted_window.present_mode
             || window.desired_maximum_frame_latency
@@ -365,17 +365,17 @@ pub struct SurfaceData {
     surface: WgpuSurface,
     configuration: SurfaceConfiguration,
     texture_view_format: Option<TextureFormat>,
-    /// bevy-render-targets patch: the surface was refused a swapchain when it
+    /// mythics-engine patch: the surface was refused a swapchain when it
     /// was last configured, and is to be made anew (see [`configure`]).
     refused: bool,
 }
 
-/// bevy-render-targets patch: how long a window refused a swapchain is given
+/// mythics-engine patch: how long a window refused a swapchain is given
 /// a new surface each frame before the refusal is left to wgpu, as upstream
 /// leaves the first one.
 const REFUSED_SURFACE_PATIENCE: core::time::Duration = core::time::Duration::from_secs(5);
 
-/// bevy-render-targets patch: configures a surface and says whether it has a
+/// mythics-engine patch: configures a surface and says whether it has a
 /// swapchain now.
 ///
 /// Upstream configures and goes on to ask for a texture, and a surface that
@@ -455,7 +455,7 @@ pub fn prepare_windows(
         let Some(mut surface_data) = maybe_surface_data else {
             continue;
         };
-        // bevy-render-targets patch: a surface without a swapchain has no
+        // mythics-engine patch: a surface without a swapchain has no
         // texture to give; `create_surfaces` replaces it.
         if surface_data.refused {
             continue;
@@ -536,7 +536,7 @@ pub fn need_surface_configuration(
     windows: Query<(&ExtractedWindow, Option<&SurfaceData>)>,
 ) -> bool {
     for (window, surface_data) in &windows {
-        // bevy-render-targets patch: a surface refused its swapchain is to be replaced.
+        // mythics-engine patch: a surface refused its swapchain is to be replaced.
         if surface_data.is_none_or(|data| data.refused)
             || window.size_changed
             || window.present_mode_changed
@@ -568,16 +568,16 @@ pub fn create_surfaces(
     render_instance: Res<RenderInstance>,
     render_adapter: Res<RenderAdapter>,
     render_device: Res<RenderDevice>,
-    // bevy-render-targets patch: the windows without a swapchain, and since when.
+    // mythics-engine patch: the windows without a swapchain, and since when.
     mut refused: Local<bevy_ecs::entity::EntityHashMap<bevy_platform::time::Instant>>,
     presenter: Option<Res<Presenter>>,
 ) {
-    // bevy-render-targets patch: in the extraction the last picture may still be on its way
+    // mythics-engine patch: in the extraction the last picture may still be on its way
     // to the display, and a surface is not configured under it.
     finish_showing(presenter);
     refused.retain(|entity, _| windows.contains(*entity));
     for (entity, mut window, handle, mut maybe_surface_data) in &mut windows {
-        // bevy-render-targets patch: a surface refused a swapchain is dropped
+        // mythics-engine patch: a surface refused a swapchain is dropped
         // here and the window given a new one in the next frame, which is
         // configured when the window can have a swapchain again (see
         // `configure`).
@@ -648,7 +648,7 @@ pub fn create_surfaces(
                 color_space: wgpu::SurfaceColorSpace::Auto,
             };
 
-            // bevy-render-targets patch: see `configure`.
+            // mythics-engine patch: see `configure`.
             let since = refused.get(&entity).copied();
             let patient = since.is_none_or(|since| since.elapsed() < REFUSED_SURFACE_PATIENCE);
             if !configure(&render_device, &surface, &configuration, patient) {
@@ -688,7 +688,7 @@ pub fn create_surfaces(
             data.configuration.height = window.physical_height;
             let caps = data.surface.get_capabilities(&render_adapter);
             data.configuration.present_mode = present_mode(&window, &caps);
-            // bevy-render-targets patch: with the latency the window asks for now.
+            // mythics-engine patch: with the latency the window asks for now.
             data.configuration.desired_maximum_frame_latency = window
                 .desired_maximum_frame_latency
                 .map(NonZero::<u32>::get)

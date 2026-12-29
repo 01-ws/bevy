@@ -139,14 +139,14 @@ impl ExtractComponent<RenderApp> for MotionBlur {
 pub struct MotionBlurUniform {
     shutter_angle: f32,
     samples: u32,
-    /// bevy-render-targets patch (CHALLENGES P20): how large the picture the
+    /// mythics-engine patch (CHALLENGES P20): how large the picture the
     /// world was drawn as is, as a share of the picture this pass blurs. See
     /// `scale_motion_blur_to_main_pass`. It is also what makes the struct
     /// sixteen bytes, which WebGL2 wants and upstream padded for.
     prepass_share: bevy_math::Vec2,
 }
 
-/// bevy-render-targets patch (CHALLENGES P20). A view with a
+/// mythics-engine patch (CHALLENGES P20). A view with a
 /// [`MainPassResolutionOverride`] draws the world, and so its motion vectors
 /// and depth, into the top-left corner of its textures; whatever set the
 /// override (an upscaler) then fills the view's whole picture from that
@@ -194,7 +194,7 @@ impl Plugin for MotionBlurPlugin {
                 Render,
                 (
                     pipeline::prepare_motion_blur_pipelines.in_set(RenderSystems::Prepare),
-                    // bevy-render-targets patch (CHALLENGES P20).
+                    // mythics-engine patch (CHALLENGES P20).
                     scale_motion_blur_to_main_pass.in_set(RenderSystems::PrepareViews),
                     prepare_view_depth_texture_usages_for_motion_blur
                         .in_set(RenderSystems::PrepareViews)

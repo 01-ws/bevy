@@ -61,7 +61,7 @@ pub fn prepare_core_3d_transmission_textures(
         };
 
         // Don't prepare a transmission texture if the number of steps is set to 0
-        // bevy-render-targets patch: and drop the one prepared before. It held a copy of the
+        // mythics-engine patch: and drop the one prepared before. It held a copy of the
         // view's main texture (66 MiB at 4K) for as long as the camera lived.
         if transmission.steps == 0 {
             commands.entity(entity).remove::<ViewTransmissionTexture>();
@@ -69,7 +69,7 @@ pub fn prepare_core_3d_transmission_textures(
         }
 
         // Don't prepare a transmission texture if there are no transmissive items to render
-        // bevy-render-targets patch: as above.
+        // mythics-engine patch: as above.
         if transmissive_3d_phase.items.is_empty() {
             commands.entity(entity).remove::<ViewTransmissionTexture>();
             continue;

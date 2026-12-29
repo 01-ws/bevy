@@ -17,7 +17,7 @@ import bevy_render::globals::Globals;
 struct MotionBlur {
     shutter_angle: f32,
     samples: u32,
-    // bevy-render-targets patch (CHALLENGES P20): the size of the picture
+    // mythics-engine patch (CHALLENGES P20): the size of the picture
     // the world was drawn as, as a share of the picture that is blurred. The
     // motion vectors and the depth are in that corner of their textures.
     prepass_share: vec2<f32>,
@@ -33,7 +33,7 @@ fn fragment(
 ) -> @location(0) vec4<f32> {
     let texture_size = vec2<f32>(textureDimensions(screen_texture));
     let frag_coords = vec2<i32>(in.uv * texture_size);
-    // bevy-render-targets patch (CHALLENGES P20): where this point is in the
+    // mythics-engine patch (CHALLENGES P20): where this point is in the
     // prepass's textures, as a pixel and as a place to sample (kept half a
     // pixel inside the corner, where the texture beyond holds nothing).
     let prepass_size = settings.prepass_share * texture_size;
@@ -83,7 +83,7 @@ fn fragment(
         }
 
         let sample_coords = vec2<i32>(sample_uv * texture_size);
-        // bevy-render-targets patch (CHALLENGES P20), as above.
+        // mythics-engine patch (CHALLENGES P20), as above.
         let sample_prepass_coords = vec2<i32>(sample_uv * prepass_size);
         let sample_prepass_uv = min(sample_uv * settings.prepass_share, (prepass_size - vec2(0.5)) / texture_size);
 

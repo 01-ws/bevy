@@ -55,7 +55,7 @@ pub fn sync_simple_transforms(
 ) {
     // Update changed entities.
     #[cfg(feature = "multi_threaded")]
-    // bevy-render-targets patch: a row that did not change costs a comparison, and one that did
+    // mythics-engine patch: a row that did not change costs a comparison, and one that did
     // a copy: fewer than this are done here before a worker is awake.
     query
         .p0()
@@ -130,14 +130,14 @@ pub fn mark_dirty_trees(
     #[cfg(feature = "multi_threaded")] mut traversal_channels: Local<
         bevy_utils::BufferedChannel<Entity>,
     >,
-    // bevy-render-targets patch: the changed entities of a frame that has few of them.
+    // mythics-engine patch: the changed entities of a frame that has few of them.
     #[cfg(feature = "multi_threaded")] mut few_changed: Local<alloc::vec::Vec<Entity>>,
 ) {
     if !static_optimizations.is_enabled() {
         return;
     }
 
-    // bevy-render-targets patch: the workers below (one for every thread of the pool, two
+    // mythics-engine patch: the workers below (one for every thread of the pool, two
     // channels and a parallel scan) were started every frame, whatever had moved, and in a
     // world where nothing or little moves starting them is all the system costs. The
     // changed entities are looked for on this thread first; a frame with no more than
@@ -566,7 +566,7 @@ mod parallel {
         nodes: NodeQuery,
         static_optimizations: Res<StaticTransformOptimizations>,
     ) {
-        // bevy-render-targets patch: with few roots the seeding is done on this thread. Cut
+        // mythics-engine patch: with few roots the seeding is done on this thread. Cut
         // as Bevy cuts it, a parallel pass over some dozens of roots in several tables is a
         // task for every root or two, and a root whose tree did not change is one test.
         let few_roots = roots
@@ -652,7 +652,7 @@ mod parallel {
             }
         }
 
-        // bevy-render-targets patch: the work is begun on this thread alone. A frame in
+        // mythics-engine patch: the work is begun on this thread alone. A frame in
         // which a few small trees moved (some characters, some effects) is finished here,
         // and no worker is started for it: a worker for every thread of the pool, each
         // turning on the queue's lock until all are idle, cost more than such a frame's
@@ -680,18 +680,18 @@ mod parallel {
         });
     }
 
-    /// bevy-render-targets patch: a pass over fewer roots than this is made on the thread that
+    /// mythics-engine patch: a pass over fewer roots than this is made on the thread that
     /// runs the system.
     const SERIAL_ROOTS_BELOW: usize = 1024;
 
-    /// bevy-render-targets patch: how many parents the thread that runs the system propagates
+    /// mythics-engine patch: how many parents the thread that runs the system propagates
     /// before the rest is shared with the pool.
     const LOCAL_PARENTS: usize = 512;
 
     /// A parallel worker that will consume processed parent entities from the queue, and push
     /// children to the queue once it has propagated their [`GlobalTransform`].
     ///
-    /// bevy-render-targets patch: with `parents` given, the worker stops once it has propagated
+    /// mythics-engine patch: with `parents` given, the worker stops once it has propagated
     /// that many parents (it finishes the batch in hand) and returns `false` if it left work
     /// in the queue; it returns `true` when it ended because all work was done. Only a
     /// worker that runs alone may be given a number.

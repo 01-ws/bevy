@@ -99,6 +99,8 @@ struct Fog {
     /// For Atmospheric Fog:
     ///     be = per-channel extinction density
     ///     bi = per-channel inscattering density
+    /// For Height Fog (`FogHeight`):
+    ///     be = density at the eye, falloff, start; bi.x = the most it hides, bi.y = where the sun's glow starts
     be: vec3<f32>,
     directional_light_exponent: f32,
     bi: vec3<f32>,
@@ -111,6 +113,7 @@ const FOG_MODE_LINEAR: u32                = 1u;
 const FOG_MODE_EXPONENTIAL: u32           = 2u;
 const FOG_MODE_EXPONENTIAL_SQUARED: u32   = 3u;
 const FOG_MODE_ATMOSPHERIC: u32           = 4u;
+const FOG_MODE_HEIGHT: u32                = 5u;
 
 @if(AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3)
 struct ClusteredLights {

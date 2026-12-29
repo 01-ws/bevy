@@ -2707,7 +2707,7 @@ pub fn prepare_indirect_parameters_build_jobs(
     }
 }
 
-/// bevy-render-targets patch: the build jobs of one view, one phase and one
+/// mythics-engine patch: the build jobs of one view, one phase and one
 /// mesh class, with ranges that follow one another made one job.
 ///
 /// Upstream makes a job of every range, and a range is made for every batch
@@ -2719,7 +2719,7 @@ pub fn prepare_indirect_parameters_build_jobs(
 /// handles each batch index of `first_batch_index..last_batch_index` on its
 /// own, so `a..b` followed by `b..c` is `a..c` and nothing else changes.
 ///
-/// `BRT_INDIRECT_BUILD_JOBS=each` in the environment gives upstream's one job
+/// `MYTHICS_INDIRECT_BUILD_JOBS=each` in the environment gives upstream's one job
 /// a range, to compare the two in one build.
 fn push_indirect_parameters_build_jobs(
     indirect_parameters_ranges: &[Range<u32>],
@@ -2728,7 +2728,7 @@ fn push_indirect_parameters_build_jobs(
 ) {
     static EACH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let merge = !*EACH.get_or_init(|| {
-        std::env::var_os("BRT_INDIRECT_BUILD_JOBS").is_some_and(|value| value == "each")
+        std::env::var_os("MYTHICS_INDIRECT_BUILD_JOBS").is_some_and(|value| value == "each")
     });
 
     let mut push = |range: Range<u32>| {
@@ -2769,7 +2769,7 @@ pub fn write_batched_instance_buffers<GFBD>(
     mut sparse_buffer_update_jobs: ResMut<SparseBufferUpdateJobs>,
     mut sparse_buffer_update_bind_groups: ResMut<SparseBufferUpdateBindGroups>,
     sparse_buffer_update_pipelines: Res<SparseBufferUpdatePipelines>,
-    // bevy-render-targets patch: what the two buffers of scene unpacking
+    // mythics-engine patch: what the two buffers of scene unpacking
     // metadata were last written with (see `write_buffer_if_contents_changed`).
     mut written_scene_unpacking_metadata: bevy_ecs::system::Local<(
         WrittenBufferContents,
@@ -2789,7 +2789,7 @@ pub fn write_batched_instance_buffers<GFBD>(
 
     let bin_unpacking_buffers = &mut *bin_unpacking_buffers;
 
-    // bevy-render-targets patch: a scene of few mesh instances has these
+    // mythics-engine patch: a scene of few mesh instances has these
     // buffers written one after another on this thread (see
     // `buffer_writes_are_inline`). Upstream makes a task of each: two, one a
     // phase, one for each view of each phase, and two more, which the task
@@ -2913,7 +2913,7 @@ pub fn write_batched_instance_buffers<GFBD>(
     });
     }
 
-    // bevy-render-targets patch: the scene unpacking metadata is one uniform
+    // mythics-engine patch: the scene unpacking metadata is one uniform
     // of 256 bytes for each batch set, made anew every frame and the same as
     // the frame before unless a batch set came, went or changed size. Written
     // here and not as two tasks, and only when it differs.
@@ -3054,7 +3054,7 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
 
             // Write the various buffers to the GPU.
             //
-            // bevy-render-targets patch: those whose values the GPU already has are left alone
+            // mythics-engine patch: those whose values the GPU already has are left alone
             // (`RawBufferVec::write_buffer_if_changed`). A batch set's buffers change when a
             // mesh enters or leaves one of its bins, not from frame to frame.
 
@@ -3212,7 +3212,7 @@ pub fn clear_indirect_parameters_buffers(
     }
 }
 
-/// bevy-render-targets patch: whether a system's buffers are written on its own
+/// mythics-engine patch: whether a system's buffers are written on its own
 /// thread, one after another, and not as tasks of the compute task pool.
 ///
 /// `element_count` is how much there is to write, in mesh instances or in
@@ -3223,17 +3223,17 @@ pub fn clear_indirect_parameters_buffers(
 /// `write_batched_instance_buffers` 0.026 ms (26 December 2026). Over it the
 /// tasks stay, for the scene whose instance buffer is megabytes.
 ///
-/// `BRT_BUFFER_WRITES=tasks` in the environment gives upstream's tasks at any
+/// `MYTHICS_BUFFER_WRITES=tasks` in the environment gives upstream's tasks at any
 /// size, to compare in one build.
 fn buffer_writes_are_inline(element_count: usize) -> bool {
     static TASKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     element_count <= INLINE_BUFFER_WRITE_LIMIT
         && !*TASKS.get_or_init(|| {
-            std::env::var_os("BRT_BUFFER_WRITES").is_some_and(|value| value == "tasks")
+            std::env::var_os("MYTHICS_BUFFER_WRITES").is_some_and(|value| value == "tasks")
         })
 }
 
-/// bevy-render-targets patch: the most mesh instances, or batches, whose
+/// mythics-engine patch: the most mesh instances, or batches, whose
 /// buffers [`buffer_writes_are_inline`] has written without tasks.
 const INLINE_BUFFER_WRITE_LIMIT: usize = 16384;
 
@@ -3245,7 +3245,7 @@ pub fn write_indirect_parameters_buffers(
     let render_device = &*render_device;
     let render_queue = &*render_queue;
 
-    // bevy-render-targets patch: a scene of few batches has these buffers
+    // mythics-engine patch: a scene of few batches has these buffers
     // written one after another on this thread (see
     // `buffer_writes_are_inline`). Upstream makes six tasks for every phase
     // there is, 54 for the nine phases of a 3D scene, and waits on the task
@@ -3332,10 +3332,10 @@ pub fn write_indirect_parameters_build_jobs(
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
     mut indirect_parameters_build_jobs: ResMut<IndirectParametersBuildJobs>,
-    // bevy-render-targets patch: what the buffer was last written with.
+    // mythics-engine patch: what the buffer was last written with.
     mut written: bevy_ecs::system::Local<WrittenBufferContents>,
 ) {
-    // bevy-render-targets patch: the jobs are made anew every frame and are
+    // mythics-engine patch: the jobs are made anew every frame and are
     // the same as the frame before while the batches are.
     write_buffer_if_contents_changed(
         &mut indirect_parameters_build_jobs.buffer,
@@ -3345,7 +3345,7 @@ pub fn write_indirect_parameters_build_jobs(
     );
 }
 
-/// bevy-render-targets patch: the bytes a buffer was last written with, and
+/// mythics-engine patch: the bytes a buffer was last written with, and
 /// which buffer that was, kept by the system that writes it.
 #[derive(Default)]
 pub struct WrittenBufferContents {
@@ -3353,7 +3353,7 @@ pub struct WrittenBufferContents {
     buffer: Option<crate::render_resource::BufferId>,
 }
 
-/// bevy-render-targets patch: [`RawBufferVec::write_buffer`], unless the GPU's
+/// mythics-engine patch: [`RawBufferVec::write_buffer`], unless the GPU's
 /// buffer already begins with these bytes.
 ///
 /// For a buffer that is cleared and filled again every frame with what it
@@ -3366,7 +3366,7 @@ pub struct WrittenBufferContents {
 /// shader wrote is not in `written`. A buffer made anew (more values than it
 /// had room for) is always written.
 ///
-/// `BRT_BUFFER_CONTENT_COMPARE=off` in the environment writes every frame, as
+/// `MYTHICS_BUFFER_CONTENT_COMPARE=off` in the environment writes every frame, as
 /// upstream does, to compare in one build.
 fn write_buffer_if_contents_changed<T: bytemuck::NoUninit>(
     values: &mut RawBufferVec<T>,
@@ -3381,7 +3381,7 @@ fn write_buffer_if_contents_changed<T: bytemuck::NoUninit>(
 
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let compare = !*OFF.get_or_init(|| {
-        std::env::var_os("BRT_BUFFER_CONTENT_COMPARE").is_some_and(|value| value == "off")
+        std::env::var_os("MYTHICS_BUFFER_CONTENT_COMPARE").is_some_and(|value| value == "off")
     });
 
     let bytes: &[u8] = bytemuck::must_cast_slice(values.values().as_slice());

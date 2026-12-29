@@ -63,7 +63,7 @@ impl Plugin for GpuReadbackPlugin {
                 .init_resource::<GpuReadbackBufferPool>()
                 .init_resource::<GpuReadbacks>()
                 .insert_resource(GpuReadbackMaxUnusedFrames(self.max_unused_frames))
-                // bevy-render-targets patch: `sync_readbacks` takes the main
+                // mythics-engine patch: `sync_readbacks` takes the main
                 // world whole, so nothing else of the extraction runs beside
                 // it; it is run only while a readback or a pooled buffer exists.
                 .add_systems(
@@ -280,7 +280,7 @@ struct GpuReadback {
     pub tx: Sender<(Entity, Buffer, Vec<u8>)>,
 }
 
-/// bevy-render-targets patch: whether [`sync_readbacks`] has anything to do: a
+/// mythics-engine patch: whether [`sync_readbacks`] has anything to do: a
 /// readback whose buffer is being mapped, or a buffer in the pool to age.
 fn readbacks_or_buffers_exist(
     readbacks: Res<GpuReadbacks>,

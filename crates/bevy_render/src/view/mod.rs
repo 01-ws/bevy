@@ -912,7 +912,7 @@ impl ViewTarget {
         }
     }
 
-    /// bevy-render-targets patch: the multisampled picture is resolved once.
+    /// mythics-engine patch: the multisampled picture is resolved once.
     /// The attachment of a pass that leaves the resolve to whatever reads
     /// the resolved picture next (`ColorAttachment::get_attachment_resolved_later`).
     pub fn get_color_attachment_resolved_later(&self) -> RenderPassColorAttachment<'_> {
@@ -923,7 +923,7 @@ impl ViewTarget {
         }
     }
 
-    /// bevy-render-targets patch: the multisampled picture is resolved once.
+    /// mythics-engine patch: the multisampled picture is resolved once.
     /// The attachment to begin and end a pass with before the resolved
     /// picture is read, where a pass has left its resolve
     /// (`ColorAttachment::take_unresolved_attachment`).
@@ -932,6 +932,26 @@ impl ViewTarget {
             self.main_textures.a.take_unresolved_attachment()
         } else {
             self.main_textures.b.take_unresolved_attachment()
+        }
+    }
+
+    /// mythics-engine patch: the multisampled picture is resolved once.
+    /// (`ColorAttachment::resolve_with_the_next_pass`.)
+    pub fn resolve_with_the_next_pass(&self) {
+        if self.main_texture.load(Ordering::SeqCst) == 0 {
+            self.main_textures.a.resolve_with_the_next_pass();
+        } else {
+            self.main_textures.b.resolve_with_the_next_pass();
+        }
+    }
+
+    /// mythics-engine patch: the multisampled picture is not written out
+    /// where nobody reads it (`ColorAttachment::get_last_attachment`).
+    pub fn get_last_color_attachment(&self) -> RenderPassColorAttachment<'_> {
+        if self.main_texture.load(Ordering::SeqCst) == 0 {
+            self.main_textures.a.get_last_attachment()
+        } else {
+            self.main_textures.b.get_last_attachment()
         }
     }
 
@@ -1173,7 +1193,7 @@ impl PostProcessBindGroupCache {
 #[derive(Component)]
 pub struct ViewDepthStencilTexture {
     pub attachment: DepthStencilAttachment,
-    /// bevy-render-targets patch: the prepass's depth is this texture and no copy of it, so
+    /// mythics-engine patch: the prepass's depth is this texture and no copy of it, so
     /// the passes after the prepass read it and write none.
     pub read_after_the_prepass: bool,
 }
@@ -1192,7 +1212,7 @@ impl ViewDepthStencilTexture {
         }
     }
 
-    /// bevy-render-targets patch: the attachment of a pass that comes after the prepass.
+    /// mythics-engine patch: the attachment of a pass that comes after the prepass.
     pub fn get_attachment_after_the_prepass(
         &self,
         store: StoreOp,
@@ -1397,7 +1417,7 @@ pub fn cleanup_view_targets_for_resize(
     mut commands: Commands,
     windows: Query<(MainEntity, &ExtractedWindow)>,
     cameras: Query<(Entity, &ExtractedCamera), With<ViewTarget>>,
-    // bevy-render-targets patch: a camera that was switched off lets go of what it drew to.
+    // mythics-engine patch: a camera that was switched off lets go of what it drew to.
     //
     // It is no longer extracted, and kept the target of its last frame for good: the window's
     // texture of that frame among it, and under DirectX 12 a window one of whose textures is held

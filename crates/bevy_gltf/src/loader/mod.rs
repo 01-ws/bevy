@@ -867,7 +867,7 @@ impl GltfLoader {
                     warn!("Failed to generate skinned mesh bounds: {err}");
                 }
 
-                // bevy-render-targets patch: what the application does to a
+                // mythics-engine patch: what the application does to a
                 // mesh as it is made, here on the loader's thread and before
                 // the mesh is an asset (mythics_patches::hand_mesh_made). It was
                 // only to be done in the main world once the mesh had
@@ -1482,7 +1482,7 @@ fn load_material(
         #[cfg(feature = "pbr_transmission_textures")]
         thickness_texture,
         ior,
-        // bevy-render-targets patch: light through a thin sheet (a leaf, a sail), which the glTF
+        // mythics-engine patch: light through a thin sheet (a leaf, a sail), which the glTF
         // extension `KHR_materials_diffuse_transmission` says and Bevy's loader passes over.
         diffuse_transmission: material
             .extensions()

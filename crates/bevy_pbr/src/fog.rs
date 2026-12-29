@@ -479,3 +479,31 @@ impl Default for DistanceFog {
         }
     }
 }
+
+/// Beside a [`DistanceFog`] whose falloff is [`FogFalloff::Exponential`]: the fog thins with
+/// height, and is added up along the way from the eye to what is seen, as Unreal's exponential
+/// height fog is. The falloff's density is then the density at the eye. Not of Bevy's own.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Reflect, ExtractComponent)]
+#[extract_component_filter(With<Camera>)]
+#[extract_app(RenderApp)]
+#[reflect(Component, Default, Debug, PartialEq, Clone)]
+pub struct FogHeight {
+    /// How quickly it thins going up, in each metre.
+    pub falloff: f32,
+    /// How far from the eye it begins, in metres.
+    pub start: f32,
+    /// The most of what is seen that it hides, 0 to 1.
+    pub most: f32,
+    /// What it glows towards the first directional light, as it reaches the sensor.
+    pub sun_color: Color,
+    /// How closely about that light: the higher, the closer.
+    pub sun_exponent: f32,
+    /// How far from the eye that glow begins, in metres.
+    pub sun_start: f32,
+}
+
+impl Default for FogHeight {
+    fn default() -> Self {
+        Self { falloff: 0.0, start: 0.0, most: 1.0, sun_color: Color::NONE, sun_exponent: 4.0, sun_start: 0.0 }
+    }
+}

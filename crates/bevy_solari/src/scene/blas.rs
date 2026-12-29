@@ -32,7 +32,7 @@ pub struct BlasManager {
     blas: HashMap<AssetId<Mesh>, Blas>,
     compaction_queue: VecDeque<(AssetId<Mesh>, u32, bool)>,
     changed: Vec<AssetId<Mesh>>,
-    // bevy-render-targets patch: the meshes that could be traced, as each was last sent to the
+    // mythics-engine patch: the meshes that could be traced, as each was last sent to the
     // GPU. A BLAS is built only once an instance in the raytracing scene uses one of them, which
     // may be long after the mesh was sent (Solari switched on later), so this is kept for all.
     traceable: HashSet<AssetId<Mesh>>,
@@ -85,7 +85,7 @@ impl BlasManager {
     }
 }
 
-/// bevy-render-targets patch: which BLAS to retire and which to build this frame.
+/// mythics-engine patch: which BLAS to retire and which to build this frame.
 ///
 /// A mesh has a BLAS while an instance in the raytracing scene uses it and it can be traced.
 /// Upstream built one for every mesh that could be traced, whether or not anything traced it,
@@ -108,7 +108,7 @@ fn plan_blas(
     (retire, build)
 }
 
-/// bevy-render-targets patch: before this frame's BLAS are queued, the entries of meshes that no
+/// mythics-engine patch: before this frame's BLAS are queued, the entries of meshes that no
 /// longer have a BLAS (retired, or sent to the GPU again and about to get a new one) leave the
 /// compaction queue, so it holds one entry per BLAS. Upstream kept them: a mesh sent again
 /// before its first entry was served had two, its new BLAS was prepared for compaction twice,
@@ -334,7 +334,7 @@ fn is_mesh_raytracing_compatible(mesh: &Mesh) -> bool {
     mesh.enable_raytracing && triangle_list && vertex_attributes && indexed_32
 }
 
-// bevy-render-targets patch: tests of which BLAS are kept, built and queued.
+// mythics-engine patch: tests of which BLAS are kept, built and queued.
 #[cfg(test)]
 mod tests {
     use super::*;

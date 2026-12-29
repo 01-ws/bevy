@@ -556,7 +556,8 @@ pbr_input.material.uv_transform = uv_transform;
 @if(VERTEX_UVS && VERTEX_TANGENTS)
         let TBN = pbr_functions::calculate_tbn_mikktspace(pbr_input.world_normal, in.world_tangent);
 
-@if(VERTEX_UVS && VERTEX_TANGENTS && STANDARD_MATERIAL_NORMAL_MAP) {
+// mythics-engine patch: lit the short way (`PlainLight`), by its shape alone.
+@if(VERTEX_UVS && VERTEX_TANGENTS && STANDARD_MATERIAL_NORMAL_MAP && (!PLAIN_LIGHT || STANDARD_MATERIAL_SPECULAR_TRANSMISSION)) {
 
         @if(BINDLESS)
         let texture = bindless_textures_2d[material_indices[slot].normal_map_texture];
@@ -627,7 +628,7 @@ pbr_input.material.uv_transform = uv_transform;
         // This code comes from the `KHR_materials_anisotropy` spec:
         // <https://github.com/KhronosGroup/glTF/blob/main/extensions/2.0/Khronos/KHR_materials_anisotropy/README.md#individual-lights>
         //
-        // bevy-render-targets patch (CHALLENGES P22): the direction of the
+        // mythics-engine patch (CHALLENGES P22): the direction of the
         // brushing is worked out whether or not the build can take it from a
         // texture. Upstream had this whole block under
         // `PBR_ANISOTROPY_TEXTURE_SUPPORTED` (the `pbr_anisotropy_texture`
@@ -688,7 +689,7 @@ pbr_input.material.uv_transform = uv_transform;
 
 }
 
-        // bevy-render-targets patch (CHALLENGES P22): a view with a normal
+        // mythics-engine patch (CHALLENGES P22): a view with a normal
         // prepass takes a surface's normal from it and leaves the block above
         // out, the direction of a material's brushing with it; the lighting
         // still divides by that direction. Every camera with ambient

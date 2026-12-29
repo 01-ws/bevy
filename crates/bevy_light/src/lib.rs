@@ -167,7 +167,7 @@ pub struct LightPlugin;
 impl Plugin for LightPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<GlobalAmbientLight>()
-            // bevy-render-targets patch: see `DirectionalLightVisibleMeshes`.
+            // mythics-engine patch: see `DirectionalLightVisibleMeshes`.
             .init_resource::<DirectionalLightVisibleMeshes>()
             .init_resource::<DirectionalLightShadowMap>()
             .init_resource::<PointLightShadowMap>()
@@ -219,7 +219,7 @@ impl Plugin for LightPlugin {
                         .after(TransformSystems::Propagate)
                         .after(SimulationLightSystems::AssignLightsToClusters),
                     (
-                        // bevy-render-targets patch: the meshes the suns see are marked by a
+                        // mythics-engine patch: the meshes the suns see are marked by a
                         // system that follows, not by a command (see
                         // `DirectionalLightVisibleMeshes`).
                         (
@@ -345,7 +345,7 @@ pub enum SimulationLightSystems {
     CheckLightVisibility,
 }
 
-// bevy-render-targets patch: the fewest rows a task of a light's pass over the meshes is
+// mythics-engine patch: the fewest rows a task of a light's pass over the meshes is
 // given. Cut as Bevy cuts it (the largest table's rows over the threads of the pool), a
 // world of some thousands of meshes in many tables made fifty to a hundred tasks of a few
 // dozen rows for each light and each view, and handing them out cost more than the tests.
@@ -354,7 +354,7 @@ const PARALLEL_CULLED_ROWS: usize = 2048;
 /// The meshes the directional lights have found in their cascades this frame, for
 /// [`mark_dir_light_meshes_visible`] to mark as seen.
 ///
-/// bevy-render-targets patch: [`check_dir_light_mesh_visibility`] used to hand these to a
+/// mythics-engine patch: [`check_dir_light_mesh_visibility`] used to hand these to a
 /// command, which built a query of every [`ViewVisibility`] in the world anew each frame
 /// (every archetype matched again, light or no light) and gave away the per-thread lists
 /// with it, to be allocated again the frame after. The lists are kept here and the marking
@@ -457,7 +457,7 @@ pub fn check_dir_light_mesh_visibility(
         let view_mask = maybe_view_mask.unwrap_or_default();
 
         for (view, view_frusta) in &frusta.frusta {
-            // bevy-render-targets patch: what is too small for the camera to draw casts no
+            // mythics-engine patch: what is too small for the camera to draw casts no
             // shadow in its picture (`TooSmall`).
             let too_small = cameras
                 .get(*view)
@@ -617,7 +617,7 @@ pub fn check_point_light_mesh_visibility(
 ) {
     checked_lights.clear();
 
-    // bevy-render-targets patch: where shadows' levels of detail are taken from is asked for
+    // mythics-engine patch: where shadows' levels of detail are taken from is asked for
     // when the first light that casts a shadow is met, not every frame: the asking makes
     // three query lenses, each matched against every archetype of the world, and a frame in
     // which no point or spot light casts a shadow has no use for the answer.

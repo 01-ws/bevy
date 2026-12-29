@@ -11,7 +11,7 @@ use bevy_render::{
 };
 use bevy_shader::load_shader_library;
 
-use crate::{DistanceFog, FogFalloff};
+use crate::{DistanceFog, FogFalloff, FogHeight};
 
 /// The GPU-side representation of the fog configuration that's sent as a uniform to the shader
 #[derive(Copy, Clone, ShaderType, Default, Debug)]
@@ -39,6 +39,7 @@ const GPU_FOG_MODE_LINEAR: u32 = 1;
 const GPU_FOG_MODE_EXPONENTIAL: u32 = 2;
 const GPU_FOG_MODE_EXPONENTIAL_SQUARED: u32 = 3;
 const GPU_FOG_MODE_ATMOSPHERIC: u32 = 4;
+const GPU_FOG_MODE_HEIGHT: u32 = 5;
 
 /// Metadata for fog
 #[derive(Default, Resource)]
@@ -52,7 +53,7 @@ pub fn prepare_fog(
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
     mut fog_meta: ResMut<FogMeta>,
-    views: Query<(Entity, &DistanceFog), With<ExtractedView>>,
+    views: Query<(Entity, &DistanceFog, Option<&FogHeight>), With<ExtractedView>>,
 ) {
     let views_iter = views.iter();
     let view_count = views_iter.len();
@@ -62,9 +63,25 @@ pub fn prepare_fog(
     else {
         return;
     };
-    for (entity, fog) in views_iter {
+    for (entity, fog, height) in views_iter {
         let gpu_fog = {
             match &fog.falloff {
+                // As thick as it is at the view's height, and thinner or thicker along the way.
+                FogFalloff::Exponential { density } if height.is_some() => {
+                    let height = height.copied().unwrap_or_default();
+                    GpuFog {
+                        mode: GPU_FOG_MODE_HEIGHT,
+                        base_color: LinearRgba::from(fog.color).to_vec4(),
+                        // No light's shadow map is asked: the colour is said, and not a light's.
+                        directional_light_color: LinearRgba::from(height.sun_color)
+                            .to_vec4()
+                            .truncate()
+                            .extend(0.0),
+                        directional_light_exponent: height.sun_exponent,
+                        be: Vec3::new(*density, height.falloff, height.start),
+                        bi: Vec3::new(height.most.clamp(0.0, 1.0), height.sun_start, 0.0),
+                    }
+                }
                 FogFalloff::Linear { start, end } => GpuFog {
                     mode: GPU_FOG_MODE_LINEAR,
                     base_color: LinearRgba::from(fog.color).to_vec4(),
@@ -128,7 +145,10 @@ impl Plugin for FogPlugin {
     fn build(&self, app: &mut App) {
         load_shader_library!(app, "fog.wesl");
 
-        app.add_plugins(ExtractComponentPlugin::<DistanceFog>::default());
+        app.add_plugins((
+            ExtractComponentPlugin::<DistanceFog>::default(),
+            ExtractComponentPlugin::<FogHeight>::default(),
+        ));
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app

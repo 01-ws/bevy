@@ -136,7 +136,7 @@ pub struct RootNonCameraView(#[reflect(ignore)] pub InternedScheduleLabel);
 pub fn camera_driver(
     world: &mut World,
     state: &mut SystemState<Query<(MainEntity, &ExtractedWindow)>>,
-    // bevy-render-targets patch: the query is kept from one frame to the next.
+    // mythics-engine patch: the query is kept from one frame to the next.
     // `World::query_filtered` built a new one every frame, matching every
     // archetype of the render world again.
     auxiliary_views: &mut QueryState<Entity, With<RootNonCameraView>>,
@@ -274,12 +274,12 @@ pub(crate) fn submit_pending_command_buffers(
     world: &mut World,
     state: &mut SystemState<(ResMut<PendingCommandBuffers>, Res<RenderQueue>)>,
 ) {
-    // bevy-render-targets patch: which render world this is, for the hand-over below.
+    // mythics-engine patch: which render world this is, for the hand-over below.
     let world_number = mythics_patches::world_number(&world.id());
     let (mut pending, queue) = state.get_mut(world).unwrap();
     #[cfg(feature = "trace")]
     let buffer_count = pending.len();
-    // bevy-render-targets patch: finishing the frame's encoders, timed apart
+    // mythics-engine patch: finishing the frame's encoders, timed apart
     // from the submission that follows.
     let since = mythics_patches::clock_start();
     let mut buffers = pending.finish().peekable();
@@ -288,7 +288,7 @@ pub(crate) fn submit_pending_command_buffers(
     if buffers.peek().is_some() {
         #[cfg(feature = "trace")]
         let _span = info_span!("queue_submit", count = buffer_count).entered();
-        // bevy-render-targets patch: what the submission can be waited on by is
+        // mythics-engine patch: what the submission can be waited on by is
         // handed on. The engine's frame pacing submitted a second time, empty,
         // every frame, only to have one.
         let index = queue.submit(buffers);
@@ -298,7 +298,7 @@ pub(crate) fn submit_pending_command_buffers(
 
 pub(crate) fn handle_uncovered_swap_chains(
     world: &mut World,
-    // bevy-render-targets patch: the query is kept from one frame to the next.
+    // mythics-engine patch: the query is kept from one frame to the next.
     // `World::query` built a new one every frame.
     windows: &mut QueryState<(MainEntity, &'static ExtractedWindow)>,
 ) {

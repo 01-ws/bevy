@@ -462,7 +462,7 @@ impl Plugin for RenderPlugin {
             render_app.add_systems(
                 RenderRecovery,
                 (
-                    // bevy-render-targets patch: a picture is shown from a thread of its own.
+                    // mythics-engine patch: a picture is shown from a thread of its own.
                     view::window::finish_showing,
                     run_render_schedule.run_if(renderer_is_ready),
                     send_time,

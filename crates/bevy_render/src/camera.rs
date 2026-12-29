@@ -617,7 +617,7 @@ pub fn extract_cameras(
                 })
                 .unwrap_or(TextureFormat::Rgba8UnormSrgb);
             let target_format = if hdr {
-                // bevy-render-targets patch: scene colour in 32 bits, where the
+                // mythics-engine patch: scene colour in 32 bits, where the
                 // camera has no need of 64 and the device can draw into it.
                 hdr_scene_colour(
                     camera,
@@ -1234,7 +1234,7 @@ mod tests {
     }
 }
 
-/// bevy-render-targets patch: whether a view with high dynamic range keeps
+/// mythics-engine patch: whether a view with high dynamic range keeps
 /// its picture in 32 bits a pixel (`Rg11b10Ufloat`) and not in 64
 /// (`Rgba16Float`).
 ///

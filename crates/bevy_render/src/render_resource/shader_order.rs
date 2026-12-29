@@ -1,4 +1,4 @@
-//! bevy-render-targets patch: a shader's text in one order.
+//! mythics-engine patch: a shader's text in one order.
 //!
 //! The WESL compiler assembles a shader's modules in the order of hash maps
 //! seeded anew in every run, so the same shader is the same declarations in
@@ -15,10 +15,10 @@
 /// nothing but the text itself. A text this cannot take apart with
 /// certainty is given back as it was.
 pub(crate) fn in_one_order(source: String) -> String {
-    // `BRT_SHADER_ORDER=off` passes every shader as it came: for telling
+    // `MYTHICS_SHADER_ORDER=off` passes every shader as it came: for telling
     // whether a fault is this ordering's.
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *OFF.get_or_init(|| std::env::var_os("BRT_SHADER_ORDER").is_some_and(|value| value == "off")) {
+    if *OFF.get_or_init(|| std::env::var_os("MYTHICS_SHADER_ORDER").is_some_and(|value| value == "off")) {
         return source;
     }
     let Some(bare) = without_comments(&source) else {

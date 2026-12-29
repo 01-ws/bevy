@@ -19,7 +19,7 @@ import bevy_render::{
 };
 
 @group(0) @binding(0) var preprocessed_depth: texture_2d<f32>;
-// bevy-render-targets patch: the normals of a multisampled view, of which the first sample is read.
+// mythics-engine patch: the normals of a multisampled view, of which the first sample is read.
 @if(MULTISAMPLED)
 @group(0) @binding(1) var normals: texture_multisampled_2d<f32>;
 @else
@@ -80,7 +80,7 @@ fn calculate_neighboring_depth_differences(pixel_coordinates: vec2<i32>) -> f32 
 }
 
 fn load_normal_view_space(uv_normals: vec2<f32>) -> vec3<f32> {
-    // bevy-render-targets patch: multisampled normals are loaded, not sampled.
+    // mythics-engine patch: multisampled normals are loaded, not sampled.
     @if(MULTISAMPLED)
     let encoded_normal = textureLoad(normals, vec2<i32>(uv_normals * vec2<f32>(textureDimensions(normals))), 0i).xyz;
     @else
@@ -112,7 +112,7 @@ fn updateSectors(
     samples_per_slice: f32,
     bitmask: u32,
 ) -> u32 {
-    // bevy-render-targets patch (CHALLENGES P14): 32 sectors whatever the
+    // mythics-engine patch (CHALLENGES P14): 32 sectors whatever the
     // sample count, both ends rounded, so the bitmask is the union of the
     // bands at a finer grain.
     let sectors = 32.0;
@@ -217,7 +217,7 @@ fn ssao(@builtin(global_invocation_id) global_id: vec3<u32>) {
         occluded_sample_count += countOneBits(bitmask);
     }
 
-    // bevy-render-targets patch (CHALLENGES P14): the mask is 32 sectors per slice.
+    // mythics-engine patch (CHALLENGES P14): the mask is 32 sectors per slice.
     visibility = 1.0 - f32(occluded_sample_count) / (slice_count * 32.0);
 
     visibility = clamp(visibility, 0.03, 1.0);

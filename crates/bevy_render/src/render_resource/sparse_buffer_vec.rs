@@ -551,7 +551,7 @@ where
         self.note_changed_index(index);
     }
 
-    /// bevy-render-targets patch: [`Self::set`], unless the element already
+    /// mythics-engine patch: [`Self::set`], unless the element already
     /// holds these bytes, in which case it is left clean.
     ///
     /// An element that is set is uploaded, whatever it was set to: its dirty

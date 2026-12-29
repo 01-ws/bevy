@@ -241,7 +241,7 @@ pub fn update_mesh_previous_global_transforms(
         let new_previous_transform = PreviousGlobalTransform(transform.affine());
         commands.entity(entity).try_insert(new_previous_transform);
     }
-    // bevy-render-targets patch: a world of fewer than `SERIAL_BELOW` meshes is gone over on
+    // mythics-engine patch: a world of fewer than `SERIAL_BELOW` meshes is gone over on
     // this thread. Cut as Bevy cuts a parallel pass (the largest table's rows over the
     // threads of the pool), some thousands of meshes in many tables were fifty to a hundred
     // tasks of a few dozen rows, and handing them out cost many times the two comparisons a
@@ -877,7 +877,7 @@ pub fn init_prepass_view_bind_group(
     });
 }
 
-/// bevy-render-targets patch: the prepass's view bind groups are kept.
+/// mythics-engine patch: the prepass's view bind groups are kept.
 /// `false` makes them each frame as upstream does, for one run measured both
 /// ways.
 pub static PREPASS_VIEW_BIND_GROUPS_ARE_KEPT: core::sync::atomic::AtomicBool =
@@ -892,7 +892,7 @@ pub fn prepare_prepass_view_bind_group(
     previous_view_uniforms: Res<PreviousViewUniforms>,
     visibility_ranges: Res<RenderVisibilityRanges>,
     mut prepass_view_bind_group: ResMut<PrepassViewBindGroup>,
-    // bevy-render-targets patch: the prepass's view bind groups are kept. The
+    // mythics-engine patch: the prepass's view bind groups are kept. The
     // four buffers the two were made from: upstream makes both again each
     // frame from the same four.
     mut made_from: bevy_ecs::system::Local<
@@ -1179,7 +1179,7 @@ pub(crate) fn specialize_prepass_material_meshes(
                     continue;
                 }
                 let Some(mesh) = render_meshes.get(mesh_instance.mesh_asset_id()) else {
-                    // bevy-render-targets patch: retry specialization once the mesh is ready
+                    // mythics-engine patch: retry specialization once the mesh is ready
                     // (bevyengine/bevy#25815, merged after 0.20.1). Skipped without a retry, an
                     // entity whose mesh was held back (RenderAssetBytesPerFrame) was never drawn.
                     view_pending_prepass_mesh_material_queues

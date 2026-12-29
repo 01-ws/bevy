@@ -80,7 +80,7 @@ where
     /// [`Self::clear_displaced_keys`] was last called.
     displaced_keys: Vec<I::Key>,
 
-    /// bevy-render-targets patch: general slabs that something was freed from and that still hold
+    /// mythics-engine patch: general slabs that something was freed from and that still hold
     /// something, since the last [`AllocationStage::commit`], which shrinks
     /// those of them that now use little of their buffer.
     slabs_with_frees: HashSet<SlabId<I>>,
@@ -335,7 +335,7 @@ where
     /// The size of this slab in slots.
     current_slot_capacity: u32,
 
-    /// bevy-render-targets patch: the smallest this slab is shrunk to, in slots:
+    /// mythics-engine patch: the smallest this slab is shrunk to, in slots:
     /// [`SlabAllocatorSettings::min_slab_size`].
     min_slot_capacity: u32,
 }
@@ -481,7 +481,7 @@ where
         // buffer for a slab we're about to throw away.
         self.allocator.free_empty_slabs(self.empty_slabs.drain());
 
-        // bevy-render-targets patch: shrink the slabs that things were freed from and that now use a
+        // mythics-engine patch: shrink the slabs that things were freed from and that now use a
         // quarter of their buffer or less, to twice what they use (never
         // under `min_slab_size`). A slab grows and is never made smaller
         // otherwise: one that kept a single small mesh while a large scene came

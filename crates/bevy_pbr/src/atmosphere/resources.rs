@@ -297,7 +297,7 @@ impl FromWorld for AtmosphereLutPipelines {
     }
 }
 
-/// bevy-render-targets patch: the sky once a pixel on a multisampled view.
+/// mythics-engine patch: the sky once a pixel on a multisampled view.
 /// `whole` is the one draw of a view that is not multisampled, or of a
 /// multisampled one drawn once a sample; `parts` the two draws of a
 /// multisampled one drawn once a pixel. One of the two is set.
@@ -307,7 +307,7 @@ pub(crate) struct RenderSkyPipelineId {
     pub parts: Option<(CachedRenderPipelineId, CachedRenderPipelineId)>,
 }
 
-/// bevy-render-targets patch: the sky once a pixel on a multisampled view.
+/// mythics-engine patch: the sky once a pixel on a multisampled view.
 ///
 /// The correction that gives each sample what its own depth asks for ran the
 /// sky's shader once a sample: 9.2 million times a frame at 1920x1200 with
@@ -334,9 +334,9 @@ pub(crate) enum RenderSkyPart {
 pub(crate) struct RenderSkyPipelineKey {
     pub msaa_samples: u32,
     pub dual_source_blending: bool,
-    /// bevy-render-targets patch: the sky once a pixel on a multisampled view.
+    /// mythics-engine patch: the sky once a pixel on a multisampled view.
     pub part: RenderSkyPart,
-    /// bevy-render-targets patch: the format of the view's picture, which
+    /// mythics-engine patch: the format of the view's picture, which
     /// upstream takes to be `Rgba16Float`.
     pub format: TextureFormat,
 }
@@ -349,7 +349,7 @@ impl SpecializedRenderPipeline for RenderSkyBindGroupLayouts {
 
         if key.msaa_samples > 1 {
             shader_defs.push("MULTISAMPLED".into());
-            // bevy-render-targets patch: the sky once a pixel on a multisampled view.
+            // mythics-engine patch: the sky once a pixel on a multisampled view.
             shader_defs.push(
                 match key.part {
                     RenderSkyPart::Whole => "EVERY_SAMPLE",
@@ -359,7 +359,7 @@ impl SpecializedRenderPipeline for RenderSkyBindGroupLayouts {
                 .into(),
             );
         }
-        // bevy-render-targets patch: the sky once a pixel on a multisampled
+        // mythics-engine patch: the sky once a pixel on a multisampled
         // view. The triangle is at depth 0, the far plane of a reversed
         // depth and what a sample holds where nothing was drawn: only such a
         // sample is not nearer than it, and every other is.
@@ -449,7 +449,7 @@ pub(super) fn queue_render_sky_pipelines(
     let dual_source_blending = render_device
         .features()
         .contains(WgpuFeatures::DUAL_SOURCE_BLENDING);
-    // bevy-render-targets patch: the sky once a pixel on a multisampled view.
+    // mythics-engine patch: the sky once a pixel on a multisampled view.
     let once_a_pixel = SKY_ONCE_A_PIXEL.load(core::sync::atomic::Ordering::Relaxed);
     for (entity, msaa, view, held) in &views {
         let mut specialize = |part| {
@@ -698,13 +698,13 @@ pub(crate) struct AtmosphereBindGroups {
     pub sky_view_lut: BindGroup,
     pub aerial_view_lut: BindGroup,
     pub render_sky: BindGroup,
-    /// bevy-render-targets patch: the sky's bind groups are kept. What the
+    /// mythics-engine patch: the sky's bind groups are kept. What the
     /// four of the tables were made from, and the sky's own two more.
     luts_key: AtmosphereBindGroupsKey,
     render_sky_key: (TextureViewId, bool),
 }
 
-/// bevy-render-targets patch: the sky's bind groups are kept.
+/// mythics-engine patch: the sky's bind groups are kept.
 ///
 /// Everything the bind groups of a view's atmosphere bind: the five uniform
 /// buffers, the medium's two tables, the atmosphere's four and the two
@@ -720,27 +720,27 @@ pub(crate) struct AtmosphereBindGroupsKey {
 }
 
 impl AtmosphereBindGroupsKey {
-    /// bevy-render-targets patch: the sky's fixed tables are kept. The two
+    /// mythics-engine patch: the sky's fixed tables are kept. The two
     /// tables that do not depend on the view: transmittance and
     /// multiscattering.
     pub(crate) fn fixed_tables(&self) -> [TextureViewId; 2] {
         [self.luts[0], self.luts[1]]
     }
 
-    /// bevy-render-targets patch: the sky-view table is kept while the sky is the same.
+    /// mythics-engine patch: the sky-view table is kept while the sky is the same.
     pub(crate) fn sky_view_table(&self) -> TextureViewId {
         self.luts[2]
     }
 }
 
 impl AtmosphereBindGroups {
-    /// bevy-render-targets patch: the sky's fixed tables are kept. What the
+    /// mythics-engine patch: the sky's fixed tables are kept. What the
     /// bind groups of the tables bind.
     pub(crate) fn tables_key(&self) -> AtmosphereBindGroupsKey {
         self.luts_key
     }
 
-    /// bevy-render-targets patch: the sky's light is kept. The same as one
+    /// mythics-engine patch: the sky's light is kept. The same as one
     /// number.
     pub(crate) fn tables_bits(&self) -> u64 {
         use core::hash::{BuildHasher, Hash, Hasher};
@@ -750,7 +750,7 @@ impl AtmosphereBindGroups {
     }
 }
 
-/// bevy-render-targets patch: the sky's bind groups are kept. `false` makes
+/// mythics-engine patch: the sky's bind groups are kept. `false` makes
 /// them again each frame as upstream does, for one run measured both ways.
 pub static ATMOSPHERE_BIND_GROUPS_ARE_KEPT: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(true);
@@ -779,7 +779,7 @@ pub(super) fn prepare_atmosphere_bind_groups(
             &AtmosphereTextures,
             &ViewDepthStencilTexture,
             &Msaa,
-            // bevy-render-targets patch: the sky's bind groups are kept
+            // mythics-engine patch: the sky's bind groups are kept
             Option<&AtmosphereBindGroups>,
         ),
         (With<Camera3d>, With<ExtractedAtmosphere>),
@@ -825,7 +825,7 @@ pub(super) fn prepare_atmosphere_bind_groups(
         .binding()
         .ok_or(AtmosphereBindGroupError::LightUniforms)?;
 
-    // bevy-render-targets patch: the sky's bind groups are kept
+    // mythics-engine patch: the sky's bind groups are kept
     let kept_from_frame_to_frame =
         ATMOSPHERE_BIND_GROUPS_ARE_KEPT.load(core::sync::atomic::Ordering::Relaxed);
     let uniforms = [
@@ -848,7 +848,7 @@ pub(super) fn prepare_atmosphere_bind_groups(
             .get(atmosphere.medium)
             .ok_or(ScatteringMediumMissingError(atmosphere.medium))?;
 
-        // bevy-render-targets patch: the sky's bind groups are kept. The four
+        // mythics-engine patch: the sky's bind groups are kept. The four
         // of the tables when nothing they bind is another buffer, view or
         // sampler; the sky's own when the view's depth is the same view too.
         let luts_key = AtmosphereBindGroupsKey {

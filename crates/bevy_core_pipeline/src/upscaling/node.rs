@@ -9,7 +9,7 @@ use bevy_render::{
     view::ViewTarget,
 };
 
-// bevy-render-targets patch: the kept bind groups are held for each view, two
+// mythics-engine patch: the kept bind groups are held for each view, two
 // a view. Upstream kept one for the system. A view's main texture is one of
 // two by turns (`ViewTarget::post_process_write`), and which one a frame ends
 // on carries over to the next frame, so a camera with an odd number of such
@@ -28,7 +28,7 @@ pub fn upscaling(
         &ViewUpscalingPipeline,
         Option<&ExtractedCamera>,
     )>,
-    // bevy-render-targets patch: the views there are, to let go of the bind
+    // mythics-engine patch: the views there are, to let go of the bind
     // groups of one that is gone.
     views: Query<(), With<ViewTarget>>,
     pipeline_cache: Res<PipelineCache>,

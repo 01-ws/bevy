@@ -269,7 +269,7 @@ pub fn trigger_screenshots(
     }
 }
 
-/// bevy-render-targets patch: whether [`extract_screenshots`] has anything to
+/// mythics-engine patch: whether [`extract_screenshots`] has anything to
 /// do: an entity of the main world asking for a screenshot that is not being
 /// taken yet, or the targets of the frame before still to be cleared.
 fn screenshots_asked_for(
@@ -334,7 +334,7 @@ fn extract_screenshots(
 fn prepare_screenshots(
     targets: Res<RenderScreenshotTargets>,
     mut prepared: ResMut<RenderScreenshotsPrepared>,
-    // bevy-render-targets patch: every window, not only those with a surface of Bevy's.
+    // mythics-engine patch: every window, not only those with a surface of Bevy's.
     windows: Query<(MainEntity, &ExtractedWindow, Option<&SurfaceData>)>,
     render_device: Res<RenderDevice>,
     screenshot_pipeline: Res<ScreenshotToScreenPipeline>,
@@ -366,7 +366,7 @@ fn prepare_screenshots(
                             ..default()
                         },
                     ),
-                    // bevy-render-targets patch: a window presented by something else (frame generation in
+                    // mythics-engine patch: a window presented by something else (frame generation in
                     // `bevy_upscalers`) has no surface here, only the view it names.
                     None => {
                         let Some(format) = extracted.swap_chain_texture_view_format else {
@@ -522,7 +522,7 @@ impl Plugin for ScreenshotPlugin {
             .init_resource::<RenderScreenshotsPrepared>()
             .init_gpu_resource::<SpecializedRenderPipelines<ScreenshotToScreenPipeline>>()
             .add_systems(RenderStartup, init_screenshot_to_screen_pipeline)
-            // bevy-render-targets patch: `extract_screenshots` takes the main
+            // mythics-engine patch: `extract_screenshots` takes the main
             // world whole, so nothing else of the extraction runs beside it;
             // it is run only when a screenshot is asked for or one is to be
             // forgotten.

@@ -19,7 +19,7 @@ import bevy_render::color_operations::linear_rgb_to_oklab;
 
 @vertex
 fn vertex(vertex: Vertex) -> VertexOutput {
-    // bevy-render-targets patch: a `var`, where Bevy 0.20.1 has a `let`. Under DX12 naga
+    // mythics-engine patch: a `var`, where Bevy 0.20.1 has a `let`. Under DX12 naga
     // adds the draw's first instance to `vertex.instance_index` wherever it writes it, and
     // writes a `let` given to it as that sum plus the first instance again: every sprite
     // but those of a view's first draw took the place and the material of instance 2n.

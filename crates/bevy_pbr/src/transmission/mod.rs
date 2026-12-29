@@ -14,7 +14,7 @@ use bevy_render::{
     render_phase::{sort_phase_system, AddRenderCommand, DrawFunctions, ViewSortedRenderPhases},
     ExtractSchedule, Render, RenderApp, RenderSystems,
 };
-pub use node::main_transmissive_pass_3d;
+pub use node::{announce_the_transmissive_copy, main_transmissive_pass_3d};
 pub use phase::Transmissive3d;
 pub use texture::ViewTransmissionTexture;
 
@@ -52,6 +52,13 @@ impl Plugin for ScreenSpaceTransmissionPlugin {
                     .after(main_opaque_pass_3d)
                     .before(main_transparent_pass_3d)
                     .in_set(Core3dSystems::MainPass),
+            )
+            // mythics-engine patch: the multisampled picture is resolved once.
+            .add_systems(
+                Core3d,
+                announce_the_transmissive_copy
+                    .before(main_opaque_pass_3d)
+                    .in_set(Core3dSystems::MainPass),
             );
     }
 }
@@ -59,7 +66,7 @@ impl Plugin for ScreenSpaceTransmissionPlugin {
 /// Configures transmission behavior, offering a trade-off between performance and visual fidelity.
 #[derive(Component, Reflect, Clone, ExtractComponent)]
 #[reflect(Component, Default, Clone)]
-// bevy-render-targets patch: the texture goes with the component.
+// mythics-engine patch: the texture goes with the component.
 #[extract_component_sync_target((Self, ViewTransmissionTexture))]
 #[extract_app(RenderApp)]
 pub struct ScreenSpaceTransmission {

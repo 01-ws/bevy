@@ -738,7 +738,7 @@ pub fn check_entities_needing_specialization<M>(
 
     // Gather all entities that need their specializations regenerated.
     //
-    // bevy-render-targets patch: on this thread, as the same system for 3D meshes
+    // mythics-engine patch: on this thread, as the same system for 3D meshes
     // (`bevy_pbr::material::check_entities_needing_specialization`) does it. The parallel pass
     // that stood here was a task for every few entities (Bevy cuts by the largest table's rows
     // over the threads of the pool), to find, on all but a few frames, nothing.
@@ -1478,7 +1478,7 @@ pub fn mark_2d_meshes_as_changed_if_their_materials_changed<M>(
 {
     // Mark meshes corresponding to changed materials.
     //
-    // bevy-render-targets patch: on this thread. On all but a few frames no material has
+    // mythics-engine patch: on this thread. On all but a few frames no material has
     // changed and the pass finds nothing, and as a parallel pass it was a task for every few
     // entities all the same.
     queries.p0().iter_mut().for_each(|mut mesh| {

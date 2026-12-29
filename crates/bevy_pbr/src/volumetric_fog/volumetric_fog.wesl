@@ -108,7 +108,7 @@ fn henyey_greenstein(neg_LdotV: f32) -> f32 {
     return FRAC_4_PI * (1.0 - g * g) / (denom * sqrt(denom));
 }
 
-// bevy-render-targets patch (CHALLENGES P21): how much of the fog volume lies
+// mythics-engine patch (CHALLENGES P21): how much of the fog volume lies
 // between a point in it and where a ray from that point leaves it, in
 // metres. `point` is in the volume's own box (0 to 1 on each side) and
 // `towards` is a direction of length one in the world, taken into that box.
@@ -315,7 +315,7 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
             }
 
             if (local_light_attenuation != 0.0) {
-                // bevy-render-targets patch (CHALLENGES P21): by the fog the sun's
+                // mythics-engine patch (CHALLENGES P21): by the fog the sun's
                 // light came through to here, not by the volume's size.
                 let fog_crossed = fog_towards(
                     (uvw_from_world * vec4(P_world, 1.0)).xyz,
@@ -431,7 +431,7 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
                 local_light_attenuation *= spot_attenuation * shadow;
             }
 
-            // bevy-render-targets patch (CHALLENGES P21): by the fog between here
+            // mythics-engine patch (CHALLENGES P21): by the fog between here
             // and the lamp, which is no more than the way to the lamp.
             let fog_crossed = min(
                 fog_towards(

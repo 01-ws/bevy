@@ -7,7 +7,7 @@
 
 import bevy_render::view::View;
 
-// bevy-render-targets patch: the depth of a multisampled view, of which the first sample is read.
+// mythics-engine patch: the depth of a multisampled view, of which the first sample is read.
 @if(MULTISAMPLED)
 @group(0) @binding(0) var input_depth: texture_depth_multisampled_2d;
 @else
@@ -49,7 +49,7 @@ fn weighted_average(depth0: f32, depth1: f32, depth2: f32, depth3: f32) -> f32 {
     return ((weight0 * depth0) + (weight1 * depth1) + (weight2 * depth2) + (weight3 * depth3)) / weight_total;
 }
 
-/// bevy-render-targets patch: the four depths a gather at `texel` with an offset of one gives,
+/// mythics-engine patch: the four depths a gather at `texel` with an offset of one gives,
 /// from the first sample of a multisampled depth.
 @if(MULTISAMPLED)
 fn load_depths(texel: vec2<i32>) -> vec4<f32> {
@@ -77,7 +77,7 @@ fn preprocess_depth(@builtin(global_invocation_id) global_id: vec3<u32>, @builti
     let pixel_coordinates3 = pixel_coordinates0 + vec2<i32>(1i, 1i);
     let input_depth_size = vec2<f32>(textureDimensions(input_depth));
     let depths_uv = (vec2<f32>(pixel_coordinates0) + view.viewport.xy) / input_depth_size;
-    // bevy-render-targets patch: a multisampled depth is neither gathered nor sampled. The
+    // mythics-engine patch: a multisampled depth is neither gathered nor sampled. The
     // same four texels are loaded, in the order a gather gives them.
     @if(MULTISAMPLED)
     let depths = load_depths(pixel_coordinates0 + vec2<i32>(view.viewport.xy));

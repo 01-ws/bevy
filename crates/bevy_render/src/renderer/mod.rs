@@ -7,7 +7,7 @@ mod wgpu_wrapper;
 pub use render_context::{
     CurrentView, FlushCommands, PendingCommandBuffers, RenderContext, RenderContextState, ViewQuery,
 };
-// bevy-render-targets patch: when the frame's encoders are finished.
+// mythics-engine patch: when the frame's encoders are finished.
 pub use render_context::{
     ENCODERS_FINISHED_AS_THEY_CLOSE, ENCODERS_FINISHED_AT_THE_END, ENCODERS_FINISHED_IN_TURN,
     FRAME_ENCODERS_ARE_FINISHED,
@@ -90,7 +90,7 @@ pub fn render_system(
         Query<(&ViewTarget, &ExtractedCamera)>,
         Query<(MainEntity, &mut ExtractedWindow)>,
         Res<RenderQueue>,
-        // bevy-render-targets patch: a picture is shown from a thread of its own.
+        // mythics-engine patch: a picture is shown from a thread of its own.
         Option<Res<crate::view::window::Presenter>>,
     )>,
     screenshot_state: &mut SystemState<SubmitScreenshotCommandsState>,

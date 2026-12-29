@@ -57,7 +57,7 @@ impl Plugin for AutoExposurePlugin {
             .unwrap();
 
         app.add_plugins(ExtractComponentPlugin::<AutoExposure>::default());
-        // bevy-render-targets patch: what auto exposure reached, for the main world.
+        // mythics-engine patch: what auto exposure reached, for the main world.
         let readings = AutoExposureReadings::default();
         app.insert_resource(readings.clone());
 
@@ -91,7 +91,7 @@ impl Plugin for AutoExposurePlugin {
     }
 }
 
-/// bevy-render-targets patch: the exposure auto exposure has reached for each camera
+/// mythics-engine patch: the exposure auto exposure has reached for each camera
 /// (main-world entity), in stops added to the camera's exposure: the camera
 /// shows the same picture with `Exposure::ev100` lowered by it and auto
 /// exposure off. Read back from the GPU a frame or two late; kept after
@@ -101,7 +101,7 @@ pub struct AutoExposureReadings(
     std::sync::Arc<std::sync::Mutex<std::collections::HashMap<Entity, AutoExposureReading>>>,
 );
 
-/// bevy-render-targets patch: one read-back of a camera's auto exposure, all of it
+/// mythics-engine patch: one read-back of a camera's auto exposure, all of it
 /// from the same frame. Exposures are in stops added to the camera's exposure.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AutoExposureReading {
@@ -181,7 +181,7 @@ impl AutoExposureReadings {
     }
 }
 
-/// bevy-render-targets patch: maps the copies the node made this frame, after they are
+/// mythics-engine patch: maps the copies the node made this frame, after they are
 /// submitted (as `gpu_readback` does).
 fn map_readbacks(buffers: Res<AutoExposureBuffers>, readings: Res<AutoExposureReadings>) {
     use std::sync::atomic::Ordering;
@@ -207,7 +207,7 @@ fn map_readbacks(buffers: Res<AutoExposureBuffers>, readings: Res<AutoExposureRe
             .slice(..)
             .map_async(MapMode::Read, move |result| {
                 if result.is_ok() {
-                    // bevy-render-targets patch: the state and the shader's `Metered`.
+                    // mythics-engine patch: the state and the shader's `Metered`.
                     let reading = readback
                         .slice(..)
                         .get_mapped_range()
@@ -242,7 +242,7 @@ fn queue_view_auto_exposure_pipelines(
     view_targets: Query<(Entity, &AutoExposure)>,
     stale: Query<Entity, (With<ViewAutoExposurePipeline>, Without<AutoExposure>)>,
 ) {
-    // bevy-render-targets patch: a view whose `AutoExposure` was removed keeps its render
+    // mythics-engine patch: a view whose `AutoExposure` was removed keeps its render
     // entity, and with it this component; the node ran on for it.
     for entity in &stale {
         commands.entity(entity).remove::<ViewAutoExposurePipeline>();
@@ -326,7 +326,7 @@ fn auto_exposure(
                 size: Some(ViewUniform::min_size()),
                 offset: 0,
             },
-            // bevy-render-targets patch: the shader's `Metered`, for the read-back.
+            // mythics-engine patch: the shader's `Metered`, for the read-back.
             auto_exposure_buffer.metered.as_entire_buffer_binding(),
         )),
     );
@@ -354,7 +354,7 @@ fn auto_exposure(
         compute_pass.dispatch_workgroups(1, 1, 1);
     }
 
-    // bevy-render-targets patch: copy the exposure and what was metered out for
+    // mythics-engine patch: copy the exposure and what was metered out for
     // `AutoExposureReadings`, unless the last copy is still being read.
     if let Some(state) = auto_exposure_buffer.state.buffer()
         && auto_exposure_buffer
@@ -382,7 +382,7 @@ fn auto_exposure(
     time_span.end(ctx.command_encoder());
 }
 
-// bevy-render-targets patch: the read-back's layout and the readings' frames.
+// mythics-engine patch: the read-back's layout and the readings' frames.
 #[cfg(test)]
 mod tests {
     use super::*;

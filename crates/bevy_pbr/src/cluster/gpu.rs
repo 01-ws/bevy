@@ -120,7 +120,7 @@ const ALLOCATION_WORKGROUP_SIZE: u32 = 256;
 /// The workgroup size of the `cluster_z_slice.wesl` shader.
 const Z_SLICING_WORKGROUP_SIZE: u32 = 64;
 
-/// bevy-render-targets patch: a view's clustering buffers and bind groups are
+/// mythics-engine patch: a view's clustering buffers and bind groups are
 /// kept from frame to frame. Upstream makes five buffers anew for every view
 /// every frame (two of them filled with zeroes from the processor, 65,536
 /// indices and a row for every cluster) and four bind groups over them.
@@ -128,7 +128,7 @@ const Z_SLICING_WORKGROUP_SIZE: u32 = 64;
 /// ways.
 pub static VIEW_CLUSTER_BUFFERS_ARE_KEPT: AtomicBool = AtomicBool::new(true);
 
-/// bevy-render-targets patch: a view with nothing to cluster (no point, spot
+/// mythics-engine patch: a view with nothing to cluster (no point, spot
 /// or rectangle light, no reflection probe, no irradiance volume, no clustered
 /// decal) records no clustering pass and reads nothing back. Upstream records
 /// its five passes and a readback whatever the count. `false` records them, for
@@ -221,7 +221,7 @@ pub struct ViewClusteringBindGroups {
     clustering_bind_group_allocate_pass: BindGroup,
     /// The bind group for the populate rasterization pass.
     clustering_bind_group_populate_pass: BindGroup,
-    /// bevy-render-targets patch: the ten buffers the four bind groups were
+    /// mythics-engine patch: the ten buffers the four bind groups were
     /// made over. While these are the view's buffers the bind groups stand.
     made_over: [BufferId; 10],
 }
@@ -318,20 +318,20 @@ pub struct ViewGpuClusteringBuffers {
     ///
     /// Since this buffer is small, [`StorageBuffer`] is fine to use.
     cluster_metadata_buffer: StorageBuffer<ClusterMetadata>,
-    /// bevy-render-targets patch: how many clusters the scratchpad was sized
+    /// mythics-engine patch: how many clusters the scratchpad was sized
     /// for, so that kept buffers are known to fit the view's grid.
     cluster_count: usize,
-    /// bevy-render-targets patch: which device the buffers were made for
+    /// mythics-engine patch: which device the buffers were made for
     /// (`mythics_patches::devices_made` when they were). The render world
     /// outlives a device Bevy recovers from, and these with it.
     of_device: u64,
-    /// bevy-render-targets patch: whether the metadata on the card is what the
+    /// mythics-engine patch: whether the metadata on the card is what the
     /// processor last set. A clustering run changes it on the card (the count
     /// of Z slices, the size of the index list, the farthest depth), so it is
     /// written again before every run; with nothing to cluster it is not read
     /// and not written.
     metadata_is_on_the_card: bool,
-    /// bevy-render-targets patch: whether a clustering run has counted into the
+    /// mythics-engine patch: whether a clustering run has counted into the
     /// view's kept offsets-and-counts buffer since it was last all zeroes. The
     /// meshes' shader reads that buffer in every frame, so a frame with nothing
     /// to cluster clears it once after the last frame that had something.
@@ -359,7 +359,7 @@ impl ViewGpuClusteringBuffers {
         }
     }
 
-    /// bevy-render-targets patch: the number of objects the view is to cluster
+    /// mythics-engine patch: the number of objects the view is to cluster
     /// this frame, as the processor set it in the metadata.
     fn clusterable_object_count(&self) -> u32 {
         let metadata = self.cluster_metadata_buffer.get();
@@ -395,7 +395,7 @@ struct ViewClusteringReadbackData {
     max_index_list_capacity: usize,
     /// Buffers corresponding to GPU readback operations in progress.
     ///
-    /// bevy-render-targets patch: no longer filled (see
+    /// mythics-engine patch: no longer filled (see
     /// `get_or_create_staging_buffer`); the field is left so that the struct is
     /// as upstream has it.
     #[allow(dead_code)]
@@ -445,7 +445,7 @@ impl ViewClusteringReadbackData {
                 mapped_at_creation: false,
             })
         });
-        // bevy-render-targets patch: upstream pushed a clone of the buffer onto
+        // mythics-engine patch: upstream pushed a clone of the buffer onto
         // `metadata_staging_pending_buffers` here, a list nothing reads or
         // empties: one entry for every view every frame for as long as the view
         // lives. The buffer is held by the map's callback until it is put back
@@ -873,7 +873,7 @@ fn cluster_on_gpu(
         Option<&ViewLightsUniformOffset>,
         Option<&ViewUniformOffset>,
         Option<&ExtractedClusterConfig>,
-        // bevy-render-targets patch: the offsets-and-counts buffer is cleared
+        // mythics-engine patch: the offsets-and-counts buffer is cleared
         // here, not made anew from zeroes.
         Option<&ViewClusterBindings>,
     )>,
@@ -899,7 +899,7 @@ fn cluster_on_gpu(
         return;
     };
 
-    // bevy-render-targets patch: the buffer every cluster's counts are in. The
+    // mythics-engine patch: the buffer every cluster's counts are in. The
     // count pass adds to it and the meshes' shader reads it.
     let cluster_offsets_and_counts_buffer = match view_cluster_bindings.buffers {
         ViewClusterBuffers::Storage {
@@ -910,7 +910,7 @@ fn cluster_on_gpu(
     };
     let buffers_are_kept = VIEW_CLUSTER_BUFFERS_ARE_KEPT.load(Ordering::Relaxed);
 
-    // bevy-render-targets patch: with nothing to cluster no pass is recorded,
+    // mythics-engine patch: with nothing to cluster no pass is recorded,
     // and so no encoder is made for this system: every cluster's counts are
     // zero already, or are cleared here once. Upstream ran five passes that
     // dispatched and drew nothing, a copy and a readback. What the readback
@@ -981,7 +981,7 @@ fn cluster_on_gpu(
     let command_encoder = render_context.command_encoder();
     command_encoder.push_debug_group("clustering");
 
-    // bevy-render-targets patch: the count pass adds to the counts, so they
+    // mythics-engine patch: the count pass adds to the counts, so they
     // start from zero. Upstream had them zero by making the buffer anew each
     // frame; a kept buffer is cleared on the card.
     let counts_were_written = view_gpu_clustering_buffers
@@ -1268,7 +1268,7 @@ fn cluster_on_gpu(
 
             {
                 // Use `encase` to populate a `ClusterMetadata`.
-                // bevy-render-targets patch: a device that was lost answers the map as done
+                // mythics-engine patch: a device that was lost answers the map as done
                 // and then has no range to give; there is nothing to read back from it.
                 let Ok(buffer_view) = captured_staging_buffer.slice(..).get_mapped_range() else {
                     return;
@@ -1304,7 +1304,7 @@ fn prepare_clustering_bind_groups(
             Entity,
             &ViewGpuClusteringBuffers,
             &ViewClusterBindings,
-            // bevy-render-targets patch: what the view was given before.
+            // mythics-engine patch: what the view was given before.
             Option<&ViewClusteringBindGroups>,
         ),
         With<ExtractedView>,
@@ -1339,7 +1339,7 @@ fn prepare_clustering_bind_groups(
         return;
     };
 
-    // bevy-render-targets patch: the buffers every view's bind groups are made
+    // mythics-engine patch: the buffers every view's bind groups are made
     // over, beside the decals' above. Each has a binding above, so each has a
     // buffer.
     let (
@@ -1392,7 +1392,7 @@ fn prepare_clustering_bind_groups(
             continue;
         };
 
-        // bevy-render-targets patch: the bind groups made over these same ten
+        // mythics-engine patch: the bind groups made over these same ten
         // buffers stand. Upstream made the four again for every view every
         // frame.
         let made_over = [
@@ -1697,7 +1697,7 @@ fn upload_view_gpu_clustering_buffers(
             .z_slices_buffer
             .write_buffer(&render_device);
 
-        // bevy-render-targets patch: with nothing to cluster the metadata is
+        // mythics-engine patch: with nothing to cluster the metadata is
         // not read (`cluster_on_gpu` records nothing), so it is written once,
         // for the buffer to be there, and not every frame.
         let nothing_to_cluster = EMPTY_CLUSTERING_IS_SKIPPED.load(Ordering::Relaxed)
@@ -1733,7 +1733,7 @@ pub fn extract_clusters_for_gpu_clustering(
     mut commands: Commands,
     mut main_world: ResMut<MainWorld>,
     render_view_clustering_index_list_sizes: Res<RenderViewClusteringReadbackData>,
-    // bevy-render-targets patch: the query over the main world is kept from one
+    // mythics-engine patch: the query over the main world is kept from one
     // frame to the next. `World::query` built a new one every frame, matching
     // every archetype of the main world again.
     mut views: Local<
@@ -1795,7 +1795,7 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
         &ExtractedClusterConfig,
         Option<&RenderViewLightProbes<EnvironmentMapLight>>,
         Option<&RenderViewLightProbes<IrradianceVolume>>,
-        // bevy-render-targets patch: what the view was given the frame before.
+        // mythics-engine patch: what the view was given the frame before.
         Option<&ViewClusterBindings>,
         Option<&mut ViewGpuClusteringBuffers>,
     )>,
@@ -1880,7 +1880,7 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
             farthest_z: 0,
         };
 
-        // bevy-render-targets patch: with nothing to cluster nothing is read
+        // mythics-engine patch: with nothing to cluster nothing is read
         // back (`cluster_on_gpu` records nothing), so the main world is told
         // here what the card would have answered: an index list of no length,
         // and the farthest depth as the card leaves it when no object is
@@ -1899,7 +1899,7 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
                 });
         }
 
-        // bevy-render-targets patch: the view's buffers of the frame before are
+        // mythics-engine patch: the view's buffers of the frame before are
         // kept while they are the size this frame asks for: only the metadata
         // is set again. Upstream made five buffers anew for every view every
         // frame, the index list and the offsets and counts each sent whole,

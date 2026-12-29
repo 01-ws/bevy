@@ -54,7 +54,7 @@ impl RenderAsset for GpuImage {
             .ok_or(AssetExtractionError::AlreadyExtracted)
     }
 
-    /// bevy-render-targets patch (patches/README.md, "an image changed
+    /// mythics-engine patch (patches/README.md, "an image changed
     /// before it was sent"). An image changed in the main world while its
     /// texels wait for their turn to be sent has none there any more (`take_gpu_data` took them the
     /// first time, and with no texture made yet it cannot tell that from an

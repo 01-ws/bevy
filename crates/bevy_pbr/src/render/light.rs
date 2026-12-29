@@ -1048,7 +1048,7 @@ pub enum LightEntity {
     },
 }
 
-/// bevy-render-targets patch: how many layers the shadow textures have, held
+/// mythics-engine patch: how many layers the shadow textures have, held
 /// from frame to frame.
 ///
 /// Upstream gives each texture exactly the layers of the lights in view this
@@ -1136,7 +1136,7 @@ mod held_shadow_layers {
     }
 }
 
-/// bevy-render-targets patch: the shadow maps' array views are kept.
+/// mythics-engine patch: the shadow maps' array views are kept.
 ///
 /// The view of all the point lights' cubemaps and the view of all the
 /// cascades and spot lights' maps, which every view's bind group binds
@@ -1149,7 +1149,7 @@ pub struct KeptShadowArrayViews {
     directional: Option<(bevy_render::render_resource::TextureId, TextureView)>,
 }
 
-/// bevy-render-targets patch: the shadow maps' array views are kept. `false`
+/// mythics-engine patch: the shadow maps' array views are kept. `false`
 /// makes them each frame as upstream does, for one run measured both ways.
 pub static SHADOW_ARRAY_VIEWS_ARE_KEPT: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(true);
@@ -1204,9 +1204,9 @@ pub fn prepare_lights(
         Local<bool>,
         Local<bool>,
         Local<HashSet<RetainedViewEntity>>,
-        // bevy-render-targets patch: shadow textures that do not follow the lights in view
+        // mythics-engine patch: shadow textures that do not follow the lights in view
         Local<HeldShadowLayers>,
-        // bevy-render-targets patch: the shadow maps' array views are kept
+        // mythics-engine patch: the shadow maps' array views are kept
         Local<KeptShadowArrayViews>,
     ),
     (
@@ -1615,7 +1615,7 @@ pub fn prepare_lights(
             size: Extent3d {
                 width: point_light_shadow_map.size as u32,
                 height: point_light_shadow_map.size as u32,
-                // bevy-render-targets patch: shadow textures that do not follow the lights in view
+                // mythics-engine patch: shadow textures that do not follow the lights in view
                 depth_or_array_layers: held_shadow_layers.cubes.layers(
                     point_light_shadow_maps_count.max(1),
                     1,
@@ -1633,7 +1633,7 @@ pub fn prepare_lights(
         },
     );
 
-    // bevy-render-targets patch: the shadow maps' array views are kept
+    // mythics-engine patch: the shadow maps' array views are kept
     let make_point_light_depth_texture_view = || {
         point_light_depth_texture
             .texture
@@ -1678,7 +1678,7 @@ pub fn prepare_lights(
                     .min(render_device.limits().max_texture_dimension_2d),
                 height: (directional_light_shadow_map.size as u32)
                     .min(render_device.limits().max_texture_dimension_2d),
-                // bevy-render-targets patch: shadow textures that do not follow the lights in view
+                // mythics-engine patch: shadow textures that do not follow the lights in view
                 depth_or_array_layers: held_shadow_layers.layers.layers(
                     (num_directional_cascades_enabled + spot_light_shadow_maps_count).max(1),
                     HeldShadowLayers::STEP,
@@ -1695,7 +1695,7 @@ pub fn prepare_lights(
         },
     );
 
-    // bevy-render-targets patch: the shadow maps' array views are kept
+    // mythics-engine patch: the shadow maps' array views are kept
     let make_directional_light_depth_texture_view = || {
         directional_light_depth_texture
             .texture
@@ -2715,7 +2715,7 @@ pub(crate) fn specialize_shadows(
                     continue;
                 }
                 let Some(mesh) = render_meshes.get(mesh_instance.mesh_asset_id()) else {
-                    // bevy-render-targets patch: retry specialization once the mesh is ready
+                    // mythics-engine patch: retry specialization once the mesh is ready
                     // (bevyengine/bevy#25815, merged after 0.20.1). Skipped without a retry, an
                     // entity whose mesh was held back (RenderAssetBytesPerFrame) was never drawn.
                     view_pending_shadow_queues
@@ -3097,7 +3097,7 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
     );
 }
 
-/// bevy-render-targets patch: no encoder for a view that draws no shadow map.
+/// mythics-engine patch: no encoder for a view that draws no shadow map.
 /// `false` gives upstream's behaviour back, for one run measured both ways.
 pub static PER_VIEW_SHADOW_PASS_SKIPS_EMPTY: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(true);
@@ -3126,7 +3126,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
 ) {
     let view_lights = view.into_inner();
 
-    // bevy-render-targets patch: no encoder for a view that draws no shadow map.
+    // mythics-engine patch: no encoder for a view that draws no shadow map.
     // `time_span` takes `ctx.command_encoder()` as its argument, which makes
     // this system's encoder whether or not a recorder exists and whether or
     // not a light view follows: an empty command buffer finished and
@@ -3163,7 +3163,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
             continue;
         };
 
-        // bevy-render-targets patch: no encoder for a view that draws no shadow map
+        // mythics-engine patch: no encoder for a view that draws no shadow map
         if skips_empty && IS_LATE && !occlusion_culling {
             continue;
         }
@@ -3336,7 +3336,7 @@ pub fn extract_shadow_lod_origin(
     lights_query: Extract<Query<Entity, Or<(With<PointLight>, With<SpotLight>)>>>,
     mut render_shadow_lod_origin: ResMut<RenderShadowLodOrigin>,
 ) {
-    // bevy-render-targets patch: `bevy_light::get_shadow_lod_origin` written
+    // mythics-engine patch: `bevy_light::get_shadow_lod_origin` written
     // out over the queries themselves. It takes three `QueryLens`, and a lens
     // is a new query state (its tables matched and its lists allocated) each
     // time one is made: three of them every frame, to find the same entity.

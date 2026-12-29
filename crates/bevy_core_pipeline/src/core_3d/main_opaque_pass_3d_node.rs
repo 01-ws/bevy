@@ -61,7 +61,7 @@ pub fn main_opaque_pass_3d(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
-    // bevy-render-targets patch: the multisampled picture is resolved once.
+    // mythics-engine patch: the multisampled picture is resolved once.
     let color_attachments = [Some(target.get_color_attachment_resolved_later())];
     let depth_stencil_attachment = Some(depth.get_attachment_after_the_prepass(StoreOp::Store));
 

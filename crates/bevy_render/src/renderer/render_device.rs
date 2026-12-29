@@ -29,7 +29,7 @@ impl From<wgpu::Device> for RenderDevice {
 
 impl RenderDevice {
     pub fn new(device: wgpu::Device) -> Self {
-        // bevy-render-targets patch: bindless slabs that fit this device's sampler limit.
+        // mythics-engine patch: bindless slabs that fit this device's sampler limit.
         crate::render_resource::fit_auto_bindless_slab_resource_limit(
             device
                 .limits()
@@ -261,7 +261,7 @@ impl RenderDevice {
     ///
     /// `desc` specifies the behavior of the sampler.
     pub fn create_sampler(&self, desc: &wgpu::SamplerDescriptor) -> Sampler {
-        // bevy-render-targets patch: no more anisotropy than the program's most.
+        // mythics-engine patch: no more anisotropy than the program's most.
         let most = mythics_patches::most_anisotropy();
         let wgpu_sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
             anisotropy_clamp: desc.anisotropy_clamp.min(most),

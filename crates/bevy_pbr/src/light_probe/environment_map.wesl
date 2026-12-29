@@ -81,7 +81,7 @@ fn compute_cubemap_sample_dir(
     } else {
         // We treat the reflection as infinitely far away in the non-parallax
         // case, so the ray origin is irrelevant.
-        // bevy-render-targets patch: the ray keeps its world direction. The probe's box
+        // mythics-engine patch: the ray keeps its world direction. The probe's box
         // only says where the probe applies. Through the box's inverse
         // transform, a box that is not a cube bent every ray toward its thin
         // axis (a 160 x 72 x 3.8 m box: about 40 to 1), and its rotation
@@ -96,6 +96,54 @@ fn compute_cubemap_sample_dir(
     // Cubemaps are left-handed, so we negate the Z coordinate.
     sample_dir.z = -sample_dir.z;
     return sample_dir;
+}
+
+/// mythics-engine patch: the light of the sky on a matte surface, from the
+/// view's own map, for `PLAIN_LIGHT`. One reading.
+fn environment_map_light_plain(N: vec3<f32>) -> vec3<f32> {
+    if (light_probes.view_cubemap_index < 0) {
+        return vec3(0.0);
+    }
+    var direction = quat_rotate(light_probes.view_rotation, N);
+    // Cube maps are left-handed so we negate the z coordinate.
+    direction.z = -direction.z;
+    @if(MULTIPLE_LIGHT_PROBES_IN_ARRAY)
+    let light = textureSampleLevel(
+        bindings::diffuse_environment_maps[light_probes.view_cubemap_index],
+        bindings::environment_map_sampler,
+        direction,
+        0.0).rgb;
+    @else
+    let light = textureSampleLevel(
+        bindings::diffuse_environment_map,
+        bindings::environment_map_sampler,
+        direction,
+        0.0).rgb;
+    return light * light_probes.intensity_for_view;
+}
+
+/// mythics-engine patch: what the sky looks like that way, from the view's
+/// own map, for a `PLAIN_LIGHT` surface that mirrors it (water). `level` is
+/// the map's mip.
+fn environment_map_seen(towards: vec3<f32>, level: f32) -> vec3<f32> {
+    if (light_probes.view_cubemap_index < 0) {
+        return vec3(0.0);
+    }
+    var direction = quat_rotate(light_probes.view_rotation, towards);
+    direction.z = -direction.z;
+    @if(MULTIPLE_LIGHT_PROBES_IN_ARRAY)
+    let light = textureSampleLevel(
+        bindings::specular_environment_maps[light_probes.view_cubemap_index],
+        bindings::environment_map_sampler,
+        direction,
+        level).rgb;
+    @else
+    let light = textureSampleLevel(
+        bindings::specular_environment_map,
+        bindings::environment_map_sampler,
+        direction,
+        level).rgb;
+    return light * light_probes.intensity_for_view;
 }
 
 // Define two versions of this function, one for the case in which there are

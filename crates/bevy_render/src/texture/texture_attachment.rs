@@ -16,13 +16,17 @@ pub struct ColorAttachment {
     pub previous_frame_texture: Option<CachedTexture>,
     clear_color: Option<WgpuColor>,
     is_first_call: Arc<AtomicBool>,
-    /// bevy-render-targets patch: the multisampled picture is resolved once.
+    /// mythics-engine patch: the multisampled picture is resolved once.
     /// A pass has drawn into the multisampled texture and left the resolve
     /// to a later one.
     unresolved: Arc<AtomicBool>,
+    /// mythics-engine patch: the multisampled picture is resolved once.
+    /// Somebody reads the resolved picture right after the next pass, which
+    /// is to resolve as it ends (`resolve_with_the_next_pass`).
+    read_next: Arc<AtomicBool>,
 }
 
-/// bevy-render-targets patch: the multisampled picture is resolved once.
+/// mythics-engine patch: the multisampled picture is resolved once.
 ///
 /// Upstream resolves a multisampled view's picture at the end of every pass
 /// that draws into it: the opaque pass, the sky, each step of the
@@ -35,6 +39,16 @@ pub struct ColorAttachment {
 /// resolves what was left with it. `false` here resolves at every pass as
 /// upstream does, for one run measured both ways.
 pub static MULTISAMPLED_PICTURE_IS_RESOLVED_ONCE: AtomicBool = AtomicBool::new(true);
+
+/// mythics-engine patch: the multisampled picture is not written out
+/// where nobody reads it.
+///
+/// After the main pass the resolved picture is all that is read, and four
+/// samples a pixel need not go to memory: a third of the traffic of a card
+/// that shares its memory with the processor, and all of a tile's. `true`
+/// where a pass after the main one draws into the samples again (the
+/// wireframe's plugin says so), and to have it as upstream has it.
+pub static SAMPLES_ARE_KEPT_AFTER_THE_MAIN_PASS: AtomicBool = AtomicBool::new(false);
 
 impl ColorAttachment {
     pub fn new(
@@ -50,6 +64,7 @@ impl ColorAttachment {
             clear_color,
             is_first_call: Arc::new(AtomicBool::new(true)),
             unresolved: Arc::new(AtomicBool::new(false)),
+            read_next: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -60,7 +75,7 @@ impl ColorAttachment {
     pub fn get_attachment(&self) -> RenderPassColorAttachment<'_> {
         if let Some(resolve_target) = self.resolve_target.as_ref() {
             let first_call = self.is_first_call.fetch_and(false, Ordering::SeqCst);
-            // bevy-render-targets patch: the multisampled picture is resolved
+            // mythics-engine patch: the multisampled picture is resolved
             // once. This pass resolves, and what was left with it.
             self.unresolved.store(false, Ordering::SeqCst);
 
@@ -81,17 +96,18 @@ impl ColorAttachment {
         }
     }
 
-    /// bevy-render-targets patch: the multisampled picture is resolved once.
+    /// mythics-engine patch: the multisampled picture is resolved once.
     ///
     /// The attachment of a pass that draws into a multisampled picture and
     /// leaves the resolve to whatever reads the resolved picture next, which
     /// has to take `take_unresolved_attachment` first. As `get_attachment`
     /// where the picture is not multisampled.
     pub fn get_attachment_resolved_later(&self) -> RenderPassColorAttachment<'_> {
+        let read_next = self.read_next.swap(false, Ordering::SeqCst);
         let Some(multisampled) = self
             .resolve_target
             .as_ref()
-            .filter(|_| MULTISAMPLED_PICTURE_IS_RESOLVED_ONCE.load(Ordering::Relaxed))
+            .filter(|_| !read_next && MULTISAMPLED_PICTURE_IS_RESOLVED_ONCE.load(Ordering::Relaxed))
         else {
             return self.get_attachment();
         };
@@ -112,7 +128,32 @@ impl ColorAttachment {
         }
     }
 
-    /// bevy-render-targets patch: the multisampled picture is resolved once.
+    /// mythics-engine patch: the multisampled picture is resolved once.
+    ///
+    /// Says that the resolved picture is read right after the next pass: that
+    /// pass resolves as it ends, from the samples it has at hand, where a pass
+    /// of its own would read them all back from memory to do it.
+    pub fn resolve_with_the_next_pass(&self) {
+        if self.resolve_target.is_some() {
+            self.read_next.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// mythics-engine patch: the multisampled picture is not written out
+    /// where nobody reads it. `get_attachment` for the last pass that draws
+    /// into the samples: it resolves them and lets them go.
+    pub fn get_last_attachment(&self) -> RenderPassColorAttachment<'_> {
+        let mut attachment = self.get_attachment();
+        if attachment.resolve_target.is_some()
+            && MULTISAMPLED_PICTURE_IS_RESOLVED_ONCE.load(Ordering::Relaxed)
+            && !SAMPLES_ARE_KEPT_AFTER_THE_MAIN_PASS.load(Ordering::Relaxed)
+        {
+            attachment.ops.store = StoreOp::Discard;
+        }
+        attachment
+    }
+
+    /// mythics-engine patch: the multisampled picture is resolved once.
     ///
     /// The attachment that resolves, where a pass has drawn since the last
     /// resolve: a pass begun with it and ended with nothing drawn brings the

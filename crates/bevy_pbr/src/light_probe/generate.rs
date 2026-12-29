@@ -540,7 +540,7 @@ pub struct FilterCursor {
     pub next: usize,
 }
 
-/// bevy-render-targets patch: the sky's light is kept.
+/// mythics-engine patch: the sky's light is kept.
 ///
 /// How many whole passes of the filter each cubemap drawn of the sky still
 /// needs, and what it was last drawn of (`atmosphere::environment`). The sky
@@ -548,9 +548,13 @@ pub struct FilterCursor {
 /// them was filtered in every frame, though a sun that stands still over a
 /// camera that stays near the ground makes the same map each time. Once what
 /// the map is made of has stood still for a whole pass from its first item,
-/// nothing of it is made until something of that changes. A generated
-/// environment map that is no sky's is not in here, and is made each frame as
-/// before: whoever draws into its cubemap does not say when.
+/// nothing of it is made until something of that changes.
+///
+/// A cubemap nobody can draw into (a picture that was loaded) is held as well,
+/// as what it is ([`SkyLightHeld::a_picture`]): another picture is another
+/// texture, and that is seen. One that can be drawn into and is no sky's is
+/// not in here, and is made each frame as before: whoever draws into it does
+/// not say when.
 #[derive(Resource, Default)]
 pub struct SkyLightsHeld(pub bevy_ecs::entity::EntityHashMap<SkyLightHeld>);
 
@@ -568,10 +572,21 @@ pub struct SkyLightHeld {
 /// The passes a changed sky needs ([`SkyLightHeld::passes`]).
 pub const SKY_LIGHT_PASSES: u32 = 2;
 
-/// bevy-render-targets patch: the sky's light is kept. `false` makes it every
+/// mythics-engine patch: the sky's light is kept. `false` makes it every
 /// frame as upstream does, for one run measured both ways.
 pub static SKY_LIGHT_IS_KEPT: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(true);
+
+impl SkyLightHeld {
+    /// What a loaded picture says it is made of.
+    const PICTURE: u64 = u64::from_le_bytes(*b"picture!");
+
+    /// Whether this is held for a loaded picture, and not for a sky that is
+    /// drawn.
+    pub fn a_picture(&self) -> bool {
+        self.made_of == [Self::PICTURE]
+    }
+}
 
 impl SkyLightsHeld {
     /// Whether `probe`'s map is whole and what it is made of stands still.
@@ -589,12 +604,12 @@ pub struct GeneratorBindGroups {
     /// The convolution, one dispatch per frame.
     pub filter: Vec<FilterItem>,
     pub copy: BindGroup,
-    /// bevy-render-targets patch: the generator's bind groups are kept. What
+    /// mythics-engine patch: the generator's bind groups are kept. What
     /// they were made from.
     pub key: GeneratorBindGroupsKey,
 }
 
-/// bevy-render-targets patch: the generator's bind groups are kept.
+/// mythics-engine patch: the generator's bind groups are kept.
 ///
 /// Everything [`GeneratorBindGroups`] binds that can change: the cubemap that
 /// is read, the intermediate one from the texture cache, the two that are
@@ -614,7 +629,7 @@ pub struct GeneratorBindGroupsKey {
     combined: bool,
 }
 
-/// bevy-render-targets patch: the generator's bind groups are kept. `false`
+/// mythics-engine patch: the generator's bind groups are kept. `false`
 /// makes them again each frame as upstream does, for one run measured both
 /// ways.
 pub static GENERATOR_BIND_GROUPS_ARE_KEPT: core::sync::atomic::AtomicBool =
@@ -626,7 +641,7 @@ pub fn prepare_generated_environment_map_bind_groups(
         Entity,
         &IntermediateTextures,
         &RenderEnvironmentMap,
-        // bevy-render-targets patch: the generator's bind groups are kept
+        // mythics-engine patch: the generator's bind groups are kept
         Option<&GeneratorBindGroups>,
     )>,
     cursors: Query<(), With<FilterCursor>>,
@@ -661,7 +676,7 @@ pub fn prepare_generated_environment_map_bind_groups(
         GENERATOR_BIND_GROUPS_ARE_KEPT.load(core::sync::atomic::Ordering::Relaxed);
 
     for (entity, textures, env_map_light, kept) in &light_probes {
-        // bevy-render-targets patch: the generator's bind groups are kept.
+        // mythics-engine patch: the generator's bind groups are kept.
         // The cursor first: the filter needs one whether or not anything is
         // made below.
         if cursors.get(entity).is_err() {
@@ -965,7 +980,7 @@ fn create_placeholder_storage_view(render_device: &RenderDevice) -> TextureView 
 
 pub fn downsampling_system(
     query: Query<(Entity, &GeneratorBindGroups, &RenderEnvironmentMap)>,
-    // bevy-render-targets patch: the sky's light is kept
+    // mythics-engine patch: the sky's light is kept
     mut skies: ResMut<SkyLightsHeld>,
     pipeline_cache: Res<PipelineCache>,
     pipelines: Option<Res<GeneratorPipelines>>,
@@ -991,10 +1006,19 @@ pub fn downsampling_system(
         return;
     };
 
-    // bevy-render-targets patch: the sky's light is kept. A map filtered into
+    // mythics-engine patch: the sky's light is kept. A map filtered into
     // other textures than before is made whole in them; and where every map
     // stands, no command encoder is asked for.
-    for (probe, bind_groups, _) in &query {
+    skies.0.retain(|probe, held| !held.a_picture() || query.contains(*probe));
+    for (probe, bind_groups, map) in &query {
+        let drawn_into = TextureUsages::RENDER_ATTACHMENT | TextureUsages::STORAGE_BINDING;
+        if !map.environment_map.texture_descriptor.usage.intersects(drawn_into) {
+            skies.0.entry(probe).or_insert_with(|| SkyLightHeld {
+                made_of: vec![SkyLightHeld::PICTURE],
+                filtered_into: None,
+                passes: SKY_LIGHT_PASSES,
+            });
+        }
         if let Some(held) = skies.0.get_mut(&probe)
             && held.filtered_into != Some(bind_groups.key)
         {
@@ -1085,7 +1109,7 @@ pub fn downsampling_system(
 
 pub fn filtering_system(
     mut query: Query<(Entity, &GeneratorBindGroups, &mut FilterCursor)>,
-    // bevy-render-targets patch: the sky's light is kept
+    // mythics-engine patch: the sky's light is kept
     mut skies: ResMut<SkyLightsHeld>,
     pipeline_cache: Res<PipelineCache>,
     pipelines: Option<Res<GeneratorPipelines>>,
@@ -1153,7 +1177,7 @@ pub fn filtering_system(
         cursor.next += 1;
         if cursor.next >= bind_groups.filter.len() {
             cursor.next = 0;
-            // bevy-render-targets patch: the sky's light is kept
+            // mythics-engine patch: the sky's light is kept
             if let Some(held) = skies.0.get_mut(&probe) {
                 held.passes = held.passes.saturating_sub(1);
             }
@@ -1254,7 +1278,7 @@ pub fn generate_environment_map_light(
 }
 
 impl SyncComponent<RenderApp, EnvironmentMapGenerationPlugin> for GeneratedEnvironmentMapLight {
-    // bevy-render-targets patch: the intermediate cubemap and the bind groups go with the map.
+    // mythics-engine patch: the intermediate cubemap and the bind groups go with the map.
     // They were left on the render entity and kept the intermediate texture (256 MiB at a face
     // of 2048), the source cubemap and the last filtered maps alive after the component was
     // removed.

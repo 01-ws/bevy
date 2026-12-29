@@ -105,7 +105,7 @@ pub trait RenderAsset: Send + Sync + 'static + Sized {
         Err(AssetExtractionError::NoExtractionImplementation)
     }
 
-    /// bevy-render-targets patch (patches/README.md, "an image changed
+    /// mythics-engine patch (patches/README.md, "an image changed
     /// before it was sent"). The asset to prepare when it is extracted again
     /// while an earlier extraction of it still waits to be prepared (for its
     /// turn under
@@ -164,7 +164,7 @@ impl<A: RenderAsset, AFTER: RenderAssetDependency + 'static> Plugin
                     ExtractSchedule,
                     extract_render_asset::<A>
                         .in_set(AssetExtractionSystems)
-                        // bevy-render-targets patch: the system takes the main
+                        // mythics-engine patch: the system takes the main
                         // world whole (`ResMut<MainWorld>`), so it runs with
                         // nothing else of the extraction beside it, and there
                         // is one of it for every kind of asset. It is run only
@@ -314,7 +314,7 @@ fn collect_render_assets_to_reextract<A: RenderAsset>(
     }
 }
 
-/// bevy-render-targets patch: whether [`extract_render_asset`] has anything to do.
+/// mythics-engine patch: whether [`extract_render_asset`] has anything to do.
 ///
 /// It has when the main world holds asset events of the type (any still in the
 /// two buffers, read or not: a superset of the ones the system has not read),
@@ -457,7 +457,7 @@ pub fn prepare_assets<A: RenderAsset>(
             continue;
         }
         if extracted_assets.added.contains(&id) {
-            // bevy-render-targets patch: extracted again while it waited.
+            // mythics-engine patch: extracted again while it waited.
             // The newer one is prepared below, with what the asset says is
             // to be kept of this one (it was dropped whole).
             if let Some(at) = extracted_assets

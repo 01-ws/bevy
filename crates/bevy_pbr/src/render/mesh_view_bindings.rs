@@ -629,19 +629,19 @@ pub struct MeshViewBindGroup {
     pub empty: BindGroup,
 }
 
-/// bevy-render-targets patch: the views' bind groups are kept. `false` makes
+/// mythics-engine patch: the views' bind groups are kept. `false` makes
 /// them again each frame as upstream does, for one run measured both ways.
 pub static MESH_VIEW_BIND_GROUPS_ARE_KEPT: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(true);
 
-/// bevy-render-targets patch: the views' bind groups are kept. How many times
+/// mythics-engine patch: the views' bind groups are kept. How many times
 /// a view's three bind groups have been made since the start: a count that
 /// goes on rising by one for each view each frame says something they bind is
 /// made anew each frame, and nothing is being kept.
 pub static MESH_VIEW_BIND_GROUPS_MADE: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
-/// bevy-render-targets patch: the views' bind groups are kept.
+/// mythics-engine patch: the views' bind groups are kept.
 ///
 /// Upstream makes the three bind groups of every view every frame: some
 /// thirty-five entries looked up, checked and tracked by wgpu for the main
@@ -808,7 +808,7 @@ pub fn prepare_mesh_view_bind_groups(
         Res<Bluenoise>,
         Res<AreaLightLuts>,
         Res<DfgLut>,
-        // bevy-render-targets patch: the views' bind groups are kept
+        // mythics-engine patch: the views' bind groups are kept
         bevy_ecs::system::Local<KeptMeshViewBindGroups>,
     ),
     // TODO: Figure out how to reuse the memory. `BindGroupEntry` is non-send on wasm with atomics.
@@ -817,7 +817,7 @@ pub fn prepare_mesh_view_bind_groups(
     #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
     mut entries_binding_array_cache: bevy_ecs::system::Local<Vec<BindGroupEntry>>,
 ) {
-    // bevy-render-targets patch: the views' bind groups are kept
+    // mythics-engine patch: the views' bind groups are kept
     let kept_from_frame_to_frame =
         MESH_VIEW_BIND_GROUPS_ARE_KEPT.load(core::sync::atomic::Ordering::Relaxed);
     kept_bind_groups.frame = kept_bind_groups.frame.wrapping_add(1);
@@ -1139,7 +1139,7 @@ pub fn prepare_mesh_view_bind_groups(
                 ));
             }
 
-            // bevy-render-targets patch: the views' bind groups are kept.
+            // mythics-engine patch: the views' bind groups are kept.
             // The offsets go on the view each frame; the bind groups are the
             // ones held where they were made from these same resources.
             let key = if kept_from_frame_to_frame {
@@ -1225,6 +1225,6 @@ pub fn prepare_mesh_view_bind_groups(
         }
     }
 
-    // bevy-render-targets patch: the views' bind groups are kept
+    // mythics-engine patch: the views' bind groups are kept
     kept_bind_groups.views.retain(|_, held| held.frame == frame);
 }

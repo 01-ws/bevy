@@ -926,7 +926,7 @@ pub fn allocate_uniforms(
     let all_views =
         gather_shadow_cascades_for_view(view_entity, shadow_cascade_views, &light_query);
 
-    // bevy-render-targets patch: no encoder and no pass for a view with no
+    // mythics-engine patch: no encoder and no pass for a view with no
     // bins to place (see `preprocess_pass_without_work_is_skipped`). The test
     // is the loop below with its dispatch taken out: a batch set is dispatched
     // for when it has a bin.
@@ -1053,7 +1053,7 @@ pub fn unpack_bins(
     let all_views =
         gather_shadow_cascades_for_view(view_entity, shadow_cascade_views, &light_query);
 
-    // bevy-render-targets patch: no encoder and no pass for a view with no
+    // mythics-engine patch: no encoder and no pass for a view with no
     // mesh instance to unpack (see `preprocess_pass_without_work_is_skipped`).
     // The test is the loop below with its dispatch taken out: a batch set is
     // dispatched for when it has a mesh instance.
@@ -1170,7 +1170,7 @@ pub fn early_gpu_preprocess(
     let all_views =
         gather_shadow_cascades_for_view(view_entity, shadow_cascade_views, &light_query);
 
-    // bevy-render-targets patch: no encoder and no pass for a view with no
+    // mythics-engine patch: no encoder and no pass for a view with no
     // work item in any phase (see `preprocess_pass_without_work_is_skipped`).
     // A view the loop below would pass over, or whose every work item buffer
     // is empty, is dispatched nothing there either.
@@ -1371,7 +1371,7 @@ pub fn early_gpu_preprocess(
     pass_span.end(&mut compute_pass);
 }
 
-/// bevy-render-targets patch: whether a preprocessing pass with nothing to
+/// mythics-engine patch: whether a preprocessing pass with nothing to
 /// dispatch is left out, encoder and all.
 ///
 /// `allocate_uniforms`, `unpack_bins` and `early_gpu_preprocess` run once for
@@ -1382,12 +1382,12 @@ pub fn early_gpu_preprocess(
 /// 0.04 ms of the render thread each, 26 December 2026), and nothing later
 /// reads what an empty pass leaves: it leaves nothing.
 ///
-/// `BRT_EMPTY_PREPROCESS_PASSES=keep` in the environment gives upstream's
+/// `MYTHICS_EMPTY_PREPROCESS_PASSES=keep` in the environment gives upstream's
 /// passes, to compare in one build.
 fn preprocess_pass_without_work_is_skipped() -> bool {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     !*KEEP.get_or_init(|| {
-        std::env::var_os("BRT_EMPTY_PREPROCESS_PASSES").is_some_and(|value| value == "keep")
+        std::env::var_os("MYTHICS_EMPTY_PREPROCESS_PASSES").is_some_and(|value| value == "keep")
     })
 }
 
@@ -1651,7 +1651,7 @@ pub(crate) fn run_build_indirect_parameters(
         return;
     };
 
-    // bevy-render-targets patch: no encoder and no pass for a view with no
+    // mythics-engine patch: no encoder and no pass for a view with no
     // batch to build for (see `preprocess_pass_without_work_is_skipped`), nor
     // while the pipelines are not there: the encoder was opened above the
     // tests below, and a frame that left by one of them submitted an empty
@@ -2722,7 +2722,7 @@ pub fn prepare_preprocess_bind_groups(
     mut bin_unpacking_bind_groups: ResMut<BinUnpackingBindGroups>,
     mut uniform_allocation_bind_groups: ResMut<UniformAllocationBindGroups>,
 ) {
-    // bevy-render-targets patch: the bind groups of views that are gone go
+    // mythics-engine patch: the bind groups of views that are gone go
     // with them. Both tables are written for every view each frame and were
     // never taken from, so a camera or a shadow-casting light that was
     // despawned kept its bind groups for good, and they kept the buffers of

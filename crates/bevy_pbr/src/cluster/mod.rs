@@ -25,7 +25,7 @@ use tracing::{error, info, trace, warn};
 use crate::{MeshPipeline, RenderViewLightProbes};
 
 pub(crate) mod gpu;
-// bevy-render-targets patch: the two switches of the kept clustering buffers,
+// mythics-engine patch: the two switches of the kept clustering buffers,
 // where a program can reach them.
 pub use gpu::{EMPTY_CLUSTERING_IS_SKIPPED, VIEW_CLUSTER_BUFFERS_ARE_KEPT};
 
@@ -744,7 +744,7 @@ impl ViewClusterBindings {
         }
     }
 
-    /// bevy-render-targets patch: whether these are buffers GPU clustering made
+    /// mythics-engine patch: whether these are buffers GPU clustering made
     /// for `clusters` clusters and `indices` indices, and so can be kept for
     /// another frame of the same size.
     pub(crate) fn holds_for_gpu_clustering(&self, clusters: usize, indices: usize) -> bool {

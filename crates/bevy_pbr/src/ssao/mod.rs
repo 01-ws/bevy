@@ -195,12 +195,12 @@ fn ssao(
     mut ctx: RenderContext,
     world_id: bevy_ecs::world::WorldId,
 ) {
-    // bevy-render-targets patch: the occlusion slot filled by another technique
+    // mythics-engine patch: the occlusion slot filled by another technique
     if slot_is_filled(world_id, view.entity()) {
         return;
     }
     let (camera, pipeline_id, bind_groups, view_uniform_offset, msaa) = view.into_inner();
-    // bevy-render-targets patch: a multisampled view's depth is read by a pipeline of its own.
+    // mythics-engine patch: a multisampled view's depth is read by a pipeline of its own.
     let (_, preprocess_depth_pipeline) = pipelines.preprocess_depth(&pipeline_cache, *msaa != Msaa::Off);
 
     let (
@@ -300,7 +300,7 @@ struct SsaoPipelines {
     shader: Handle<Shader>,
     depth_format: TextureFormat,
 
-    // bevy-render-targets patch: what reads the prepass of a multisampled view. The depth is
+    // mythics-engine patch: what reads the prepass of a multisampled view. The depth is
     // read by a pipeline and a layout of its own, made when the first such view is met; the
     // normals by a layout of their own, which the pipeline's key chooses.
     preprocess_depth_shader: Handle<Shader>,
@@ -309,7 +309,7 @@ struct SsaoPipelines {
 }
 
 impl SsaoPipelines {
-    /// bevy-render-targets patch: the layout and the pipeline that make the depths' levels from
+    /// mythics-engine patch: the layout and the pipeline that make the depths' levels from
     /// a view's depth, multisampled or not.
     fn preprocess_depth(
         &self,
@@ -464,7 +464,7 @@ impl FromWorld for SsaoPipelines {
             ),
         );
 
-        // bevy-render-targets patch: the same with the normals of a multisampled view.
+        // mythics-engine patch: the same with the normals of a multisampled view.
         let ssao_bind_group_layout_multisampled = BindGroupLayoutDescriptor::new(
             "ssao_ssao_bind_group_layout_multisampled",
             &BindGroupLayoutEntries::sequential(
@@ -539,7 +539,7 @@ impl FromWorld for SsaoPipelines {
 struct SsaoPipelineKey {
     quality_level: ScreenSpaceAmbientOcclusionQualityLevel,
     temporal_jitter: bool,
-    // bevy-render-targets patch: the view's normals are multisampled.
+    // mythics-engine patch: the view's normals are multisampled.
     multisampled: bool,
 }
 
@@ -565,7 +565,7 @@ impl SpecializedComputePipeline for SsaoPipelines {
             shader_defs.push("USE_R16FLOAT".into());
         }
 
-        // bevy-render-targets patch: the normals of a multisampled view.
+        // mythics-engine patch: the normals of a multisampled view.
         if key.multisampled {
             shader_defs.push("MULTISAMPLED".into());
         }
@@ -592,11 +592,13 @@ fn extract_ssao_settings(
     cameras: Extract<
         Query<
             (RenderEntity, &Camera, &ScreenSpaceAmbientOcclusion),
-            (With<Camera3d>, With<DepthPrepass>, With<NormalPrepass>),
+            // mythics-engine patch: an occlusion that finds the normals in
+            // the depth has no normal prepass, and goes into the same slot.
+            (With<Camera3d>, With<DepthPrepass>),
         >,
     >,
 ) {
-    // bevy-render-targets patch: a multisampled camera is not refused. The occlusion is
+    // mythics-engine patch: a multisampled camera is not refused. The occlusion is
     // worked out once a pixel, from the first sample of the depth and the normals, and the
     // lighting reads it once a pixel as it does without multisampling.
     for (entity, camera, ssao_settings) in &cameras {
@@ -618,14 +620,14 @@ pub struct ScreenSpaceAmbientOcclusionResources {
     pub screen_space_ambient_occlusion_texture: CachedTexture, // Spatially denoised texture
     depth_differences_texture: CachedTexture,
     settings_buffer: Buffer,
-    /// bevy-render-targets patch: the occlusion slot filled by another
+    /// mythics-engine patch: the occlusion slot filled by another
     /// technique. Made for a view whose slot is: the textures are stand-ins
     /// of sixteen texels, and the one that is public is whatever the other
     /// technique has put there since.
     slot_only: bool,
 }
 
-/// bevy-render-targets patch: the occlusion slot filled by another technique.
+/// mythics-engine patch: the occlusion slot filled by another technique.
 ///
 /// The lighting of a view with [`ScreenSpaceAmbientOcclusion`] reads its
 /// occlusion from
@@ -660,7 +662,7 @@ fn prepare_ssao_textures(
         Entity,
         &ExtractedCamera,
         &ScreenSpaceAmbientOcclusion,
-        // bevy-render-targets patch: the occlusion slot filled by another technique
+        // mythics-engine patch: the occlusion slot filled by another technique
         Option<&ScreenSpaceAmbientOcclusionResources>,
     )>,
     world_id: bevy_ecs::world::WorldId,
@@ -669,7 +671,7 @@ fn prepare_ssao_textures(
         let Some(physical_viewport_size) = camera.physical_viewport_size else {
             continue;
         };
-        // bevy-render-targets patch: the occlusion slot filled by another
+        // mythics-engine patch: the occlusion slot filled by another
         // technique. The component is made once, of stand-ins, and left as
         // the other technique keeps it; made again whole the frame the slot
         // is given back.
@@ -785,13 +787,13 @@ fn prepare_ssao_pipelines(
         &ScreenSpaceAmbientOcclusion,
         Has<TemporalJitter>,
         Option<&Msaa>,
-        // bevy-render-targets patch: the occlusion slot filled by another technique
+        // mythics-engine patch: the occlusion slot filled by another technique
         Has<SsaoPipelineId>,
     )>,
     world_id: bevy_ecs::world::WorldId,
 ) {
     for (entity, ssao_settings, temporal_jitter, msaa, has_pipeline_id) in &views {
-        // bevy-render-targets patch: the occlusion slot filled by another
+        // mythics-engine patch: the occlusion slot filled by another
         // technique. No pipeline for a pass that does not run, and what was
         // made before the slot was filled is taken off once.
         if slot_is_filled(world_id, entity) {
@@ -851,14 +853,19 @@ fn prepare_ssao_bind_groups(
     };
 
     for (entity, ssao_resources, prepass_textures, msaa) in &views {
-        // bevy-render-targets patch: the occlusion slot filled by another technique
+        // mythics-engine patch: the occlusion slot filled by another technique
         if slot_is_filled(world_id, entity) {
+            continue;
+        }
+        // mythics-engine patch: without a normal prepass there is nothing here to
+        // bind; another occlusion fills the slot.
+        if prepass_textures.normal_view().is_none() {
             continue;
         }
         let Some(depth_view) = prepass_textures.depth_only_view() else {
             continue;
         };
-        // bevy-render-targets patch: the layouts that take a multisampled view's prepass.
+        // mythics-engine patch: the layouts that take a multisampled view's prepass.
         let multisampled = msaa.is_some_and(|msaa| *msaa != Msaa::Off);
         let (preprocess_depth_layout, _) = pipelines.preprocess_depth(&pipeline_cache, multisampled);
         let ssao_layout = if multisampled {

@@ -145,7 +145,7 @@ fn load_module(
         ShaderCacheSource::SpirV(_) => {
             unimplemented!("Enable feature \"shader_format_spirv\" to use SPIR-V shaders")
         }
-        // bevy-render-targets patch: the same shader is the same bytes in
+        // mythics-engine patch: the same shader is the same bytes in
         // every run, so that a driver finds what it compiled of it before.
         ShaderCacheSource::Wgsl(src) => {
             ShaderSource::Wgsl(Cow::Owned(shader_order::in_one_order(src)))
@@ -658,7 +658,7 @@ impl PipelineCache {
             })
             .collect::<SmallVec<[_; BIND_GROUP_LAYOUTS_INLINE_CAPACITY]>>();
 
-        // bevy-render-targets patch: the driver's cache of compiled
+        // mythics-engine patch: the driver's cache of compiled
         // pipelines, where the application keeps one (mythics_patches).
         let driver_pipelines = mythics_patches::driver_pipelines();
         create_pipeline_task(
@@ -785,7 +785,7 @@ impl PipelineCache {
             })
             .collect::<SmallVec<[_; BIND_GROUP_LAYOUTS_INLINE_CAPACITY]>>();
 
-        // bevy-render-targets patch: the driver's cache of compiled
+        // mythics-engine patch: the driver's cache of compiled
         // pipelines, where the application keeps one (mythics_patches).
         let driver_pipelines = mythics_patches::driver_pipelines();
         create_pipeline_task(
@@ -852,7 +852,7 @@ impl PipelineCache {
             })
             .collect::<SmallVec<[_; BIND_GROUP_LAYOUTS_INLINE_CAPACITY]>>();
 
-        // bevy-render-targets patch: the driver's cache of compiled
+        // mythics-engine patch: the driver's cache of compiled
         // pipelines, where the application keeps one (mythics_patches).
         let driver_pipelines = mythics_patches::driver_pipelines();
         create_pipeline_task(

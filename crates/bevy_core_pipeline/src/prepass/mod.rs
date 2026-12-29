@@ -90,7 +90,7 @@ pub struct DeferredPrepass;
 #[require(DepthPrepass)]
 pub struct DepthPrepassDoubleBuffer;
 
-/// bevy-render-targets patch: the camera's [`DepthPrepass`] is the depth its picture is drawn
+/// mythics-engine patch: the camera's [`DepthPrepass`] is the depth its picture is drawn
 /// with, not a copy of it.
 ///
 /// Upstream copies the whole depth texture after every prepass, since the passes that follow
@@ -109,12 +109,12 @@ pub struct DepthPrepassDoubleBuffer;
 #[reflect(Component, Default, Clone)]
 pub struct DepthPrepassShared;
 
-/// bevy-render-targets patch: whether [`DepthPrepassShared`] is heeded. Off, every prepass's
+/// mythics-engine patch: whether [`DepthPrepassShared`] is heeded. Off, every prepass's
 /// depth is copied, as upstream.
 pub static DEPTH_PREPASS_CAN_BE_SHARED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(true);
 
-/// bevy-render-targets patch: something was made that writes depth after the prepass and is not
+/// mythics-engine patch: something was made that writes depth after the prepass and is not
 /// in it: an opaque material without a prepass, alpha to coverage, a masked or opaque effect.
 /// Set once and left: from the next frame on no camera shares its depth.
 pub static DEPTH_IS_WRITTEN_AFTER_THE_PREPASS: core::sync::atomic::AtomicBool =

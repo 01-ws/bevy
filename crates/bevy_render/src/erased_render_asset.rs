@@ -136,7 +136,7 @@ impl<A: ErasedRenderAsset, AFTER: ErasedRenderAssetDependency + 'static> Plugin
                     ExtractSchedule,
                     extract_erased_render_asset::<A>
                         .in_set(AssetExtractionSystems)
-                        // bevy-render-targets patch: as `extract_render_asset`
+                        // mythics-engine patch: as `extract_render_asset`
                         // (render_asset.rs). There is one of these for every
                         // type of material.
                         .run_if(erased_render_asset_extraction_due::<A>),
@@ -281,7 +281,7 @@ fn collect_erased_render_assets_to_reextract<A: ErasedRenderAsset>(
     }
 }
 
-/// bevy-render-targets patch: whether [`extract_erased_render_asset`] has
+/// mythics-engine patch: whether [`extract_erased_render_asset`] has
 /// anything to do: asset events of the type in the main world's buffers, what
 /// was extracted the frame before not yet cleared, or assets to extract again
 /// after a device recovery. See `render_asset_extraction_due` (render_asset.rs).

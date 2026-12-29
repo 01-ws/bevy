@@ -45,7 +45,7 @@ pub struct RawBufferVec<T: NoUninit> {
     buffer_usage: BufferUsages,
     label: Option<String>,
     changed: bool,
-    /// bevy-render-targets patch: whether the values have changed since they were last written
+    /// mythics-engine patch: whether the values have changed since they were last written
     /// to the GPU, for [`RawBufferVec::write_buffer_if_changed`]. Every way of changing them
     /// sets it, [`RawBufferVec::values_mut`] included, whether or not it is then used to.
     unwritten: bool,
@@ -194,7 +194,7 @@ impl<T: NoUninit> RawBufferVec<T> {
         }
     }
 
-    /// bevy-render-targets patch: [`RawBufferVec::write_buffer`], unless the GPU's buffer
+    /// mythics-engine patch: [`RawBufferVec::write_buffer`], unless the GPU's buffer
     /// already holds these values.
     ///
     /// A write is not free where nothing changed: `Queue::write_buffer` makes a staging buffer

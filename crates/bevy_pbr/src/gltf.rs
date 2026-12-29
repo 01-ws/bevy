@@ -55,7 +55,7 @@ pub fn standard_material_from_gltf_material(material: &GltfMaterial) -> Standard
         #[cfg(feature = "pbr_transmission_textures")]
         thickness_texture: material.thickness_texture.clone(),
         ior: material.ior,
-        // bevy-render-targets patch: see `GltfMaterial::diffuse_transmission`.
+        // mythics-engine patch: see `GltfMaterial::diffuse_transmission`.
         diffuse_transmission: material.diffuse_transmission,
         attenuation_distance: material.attenuation_distance,
         attenuation_color: material.attenuation_color,

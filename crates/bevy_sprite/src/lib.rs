@@ -153,7 +153,7 @@ fn calculate_bounds_2d(
         }
     }
 
-    // bevy-render-targets patch: with fewer than `SERIAL_BELOW` rows to look at, the two
+    // mythics-engine patch: with fewer than `SERIAL_BELOW` rows to look at, the two
     // passes over what changed are made on this thread. Cut as Bevy cuts a parallel pass (the
     // largest table's rows over the threads of the pool), some hundreds of sprites and flat
     // meshes were a task for every few of them, to find on most frames that none had changed.

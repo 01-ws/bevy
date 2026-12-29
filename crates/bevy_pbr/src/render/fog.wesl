@@ -76,3 +76,23 @@ fn atmospheric_fog(
         input_color.a
     );
 }
+
+/// Fog that thins with height, added up along the way: `be` is its density at the eye, how
+/// quickly it thins going up, and how far off it begins; `bi` the most it hides and where its
+/// glow towards the sun begins. `towards_sun` is the cosine between the way and the sun's.
+fn height_fog(
+    fog_params: Fog,
+    input_color: vec4<f32>,
+    distance: f32,
+    rise: f32,
+    towards_sun: f32,
+) -> vec4<f32> {
+    let x = clamp(fog_params.be.y * rise, -80.0, 80.0);
+    let along = select((1.0 - exp(-x)) / x, 1.0 - 0.5 * x, abs(x) < 0.001);
+    let density = fog_params.be.x * along;
+    let hides = min(1.0 - exp(-density * max(distance - fog_params.be.z, 0.0)), fog_params.bi.x);
+    let glows = 1.0 - exp(-density * max(distance - fog_params.bi.y, 0.0));
+    let sun = fog_params.directional_light_color.rgb
+        * pow(max(towards_sun, 0.0), fog_params.directional_light_exponent) * glows;
+    return vec4<f32>(input_color.rgb * (1.0 - hides) + fog_params.base_color.rgb * hides + sun, input_color.a);
+}

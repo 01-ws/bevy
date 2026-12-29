@@ -1051,6 +1051,37 @@ where
 #[repr(transparent)]
 pub struct InputUniformIndex(pub u32);
 
+/// mythics-engine patch: how many draws of meshes the CPU has told the GPU to
+/// make since the program began, all passes together, and in how many
+/// commands. Every (mesh, material) there is in a view is a draw, also one the
+/// GPU then finds nothing of in sight; whether an empty one is skipped is the
+/// device's to say (`MULTI_DRAW_INDIRECT_COUNT`).
+pub static DRAWS_TOLD: DrawsTold = DrawsTold {
+    draws: core::sync::atomic::AtomicU64::new(0),
+    commands: core::sync::atomic::AtomicU64::new(0),
+};
+
+/// See [`DRAWS_TOLD`].
+pub struct DrawsTold {
+    draws: core::sync::atomic::AtomicU64,
+    commands: core::sync::atomic::AtomicU64,
+}
+
+impl DrawsTold {
+    fn count(&self, draws: u32) {
+        self.draws.fetch_add(draws as u64, core::sync::atomic::Ordering::Relaxed);
+        self.commands.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The draws and the commands so far.
+    pub fn so_far(&self) -> (u64, u64) {
+        (
+            self.draws.load(core::sync::atomic::Ordering::Relaxed),
+            self.commands.load(core::sync::atomic::Ordering::Relaxed),
+        )
+    }
+}
+
 impl<BPI> BinnedRenderPhase<BPI>
 where
     BPI: BinnedPhaseItem,
@@ -1188,6 +1219,9 @@ where
     }
 
     /// Renders all batchable meshes queued in this phase.
+    ///
+    /// mythics-engine patch: what is told to the GPU is counted
+    /// ([`DRAWS_TOLD`]).
     fn render_batchable_meshes<'w>(
         &self,
         render_pass: &mut TrackedRenderPass<'w>,
@@ -1228,6 +1262,7 @@ where
                             continue;
                         };
 
+                        DRAWS_TOLD.count(1);
                         draw_function.draw(world, render_pass, view, &binned_phase_item)?;
                     }
                 }
@@ -1252,6 +1287,7 @@ where
                         continue;
                     };
 
+                    DRAWS_TOLD.count(1);
                     draw_function.draw(world, render_pass, view, &binned_phase_item)?;
                 }
             }
@@ -1301,6 +1337,7 @@ where
                         continue;
                     };
 
+                    DRAWS_TOLD.count(batch_set.batch_count);
                     draw_function.draw(world, render_pass, view, &binned_phase_item)?;
                 }
             }

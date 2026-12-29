@@ -16,6 +16,25 @@ use tracing::error;
 #[cfg(feature = "trace")]
 use tracing::info_span;
 
+/// mythics-engine patch: the multisampled picture is resolved once.
+///
+/// Before the opaque pass: where this pass will copy the picture, the opaque
+/// pass resolves it as it ends. A pass begun for the resolve alone would read
+/// every sample back.
+pub fn announce_the_transmissive_copy(
+    view: ViewQuery<(&ExtractedView, &ScreenSpaceTransmission, &ViewTarget)>,
+    transmissive_phases: Res<ViewSortedRenderPhases<Transmissive3d>>,
+) {
+    let (extracted_view, transmission_settings, target) = view.into_inner();
+    if transmission_settings.steps > 0
+        && transmissive_phases
+            .get(&extracted_view.retained_view_entity)
+            .is_some_and(|phase| !phase.items.is_empty())
+    {
+        target.resolve_with_the_next_pass();
+    }
+}
+
 pub fn main_transmissive_pass_3d(
     world: &World,
     view: ViewQuery<(
@@ -57,13 +76,13 @@ pub fn main_transmissive_pass_3d(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
-    // bevy-render-targets patch: the multisampled picture is resolved once.
+    // mythics-engine patch: the multisampled picture is resolved once.
     // With nothing to draw no pass is begun, and no attachment is taken for one.
     if transmissive_phase.items.is_empty() {
         return;
     }
 
-    // bevy-render-targets patch: the multisampled picture is resolved once.
+    // mythics-engine patch: the multisampled picture is resolved once.
     // The colour attachment is taken for each pass begun, since each leaves
     // the picture unresolved again; the depth attachment once, as upstream.
     let depth_stencil_attachment = Some(depth.get_attachment_after_the_prepass(StoreOp::Store));
@@ -77,7 +96,7 @@ pub fn main_transmissive_pass_3d(
             // `transmissive_phase.items` are depth sorted, so we split them into N = `steps`
             // ranges, rendering them back-to-front in multiple steps, allowing multiple levels of transparency.
             for range in split_range(0..transmissive_phase.items.len(), steps) {
-                // bevy-render-targets patch: the multisampled picture is
+                // mythics-engine patch: the multisampled picture is
                 // resolved once. The copy reads the resolved picture, so what
                 // the passes before this one left is resolved first.
                 if let Some(attachment) = target.take_unresolved_color_attachment() {

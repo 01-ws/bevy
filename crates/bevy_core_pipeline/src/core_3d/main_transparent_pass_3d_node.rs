@@ -72,7 +72,14 @@ pub fn main_transparent_pass_3d(
 
         let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
             label: Some("main_transparent_pass_3d"),
-            color_attachments: &[Some(target.get_color_attachment())],
+            // mythics-engine patch: the multisampled picture is not
+            // written out where nobody reads it. The transparency that needs
+            // no order draws into it again; without that this is the last.
+            color_attachments: &[Some(if has_oit {
+                target.get_color_attachment()
+            } else {
+                target.get_last_color_attachment()
+            })],
             // NOTE: For the transparent pass we load the depth buffer. There should be no
             // need to write to it, but store is set to `true` as a workaround for issue #3776,
             // https://github.com/bevyengine/bevy/issues/3776
@@ -118,7 +125,7 @@ pub fn main_transparent_pass_3d(
     }
 }
 
-/// bevy-render-targets patch: the multisampled picture is resolved once.
+/// mythics-engine patch: the multisampled picture is resolved once.
 ///
 /// The end of the main pass. The opaque pass, the sky and the transmissive
 /// pass leave a multisampled picture unresolved; the transparent pass

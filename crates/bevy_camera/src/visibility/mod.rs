@@ -318,7 +318,7 @@ impl<'a> SetViewVisibility for Mut<'a, ViewVisibility> {
 #[reflect(Component, Default, Debug)]
 pub struct NoFrustumCulling;
 
-/// bevy-render-targets patch: the least a camera draws (`mythics_patches::draw_no_smaller`), at
+/// mythics-engine patch: the least a camera draws (`mythics_patches::draw_no_smaller`), at
 /// its place, as a mesh is held against it.
 #[derive(Clone, Copy, Debug)]
 pub struct TooSmall {
@@ -586,7 +586,7 @@ impl Plugin for VisibilityPlugin {
     }
 }
 
-// bevy-render-targets patch: the passes of this file over every entity were each cut into as
+// mythics-engine patch: the passes of this file over every entity were each cut into as
 // many tasks as the largest table has rows divided by the threads of the pool allows (a
 // world of some thousands of entities in many tables makes fifty to a hundred tasks of a
 // few dozen rows), and handing those out cost ten to twenty times the work in them. A pass
@@ -651,7 +651,7 @@ pub fn calculate_bounds(
         }
     }
 
-    // bevy-render-targets patch: see `SERIAL_BELOW`.
+    // mythics-engine patch: see `SERIAL_BELOW`.
     if few_rows(update_aabb.iter().size_hint()) {
         for (mesh_handle, mut old_aabb) in &mut update_aabb {
             if let Some(aabb) = meshes.get(mesh_handle).and_then(MeshAabb::get_aabb) {
@@ -811,7 +811,7 @@ fn propagate_recursive(
 /// Track entities that were visible last frame, used to granularly update
 /// [`ViewVisibility`] this frame without spurious `Change` detecation.
 fn reset_view_visibility(mut reset_query: Query<&mut ViewVisibility, Without<NoCpuCulling>>) {
-    // bevy-render-targets patch: see `SERIAL_BELOW`.
+    // mythics-engine patch: see `SERIAL_BELOW`.
     if few_rows(reset_query.iter().size_hint()) {
         for mut view_visibility in &mut reset_query {
             view_visibility.bypass_change_detection().update();
@@ -873,12 +873,12 @@ pub fn check_visibility_cpu_culling(
         if !camera.is_active {
             continue;
         }
-        // bevy-render-targets patch: see `TooSmall`.
+        // mythics-engine patch: see `TooSmall`.
         let too_small = place.and_then(|place| TooSmall::new(world, view, camera, place));
 
         let view_mask = maybe_view_mask.unwrap_or_default();
 
-        // bevy-render-targets patch: tasks of at least `PARALLEL_CULLED_ROWS` rows (see
+        // mythics-engine patch: tasks of at least `PARALLEL_CULLED_ROWS` rows (see
         // `SERIAL_BELOW`). What each row is tested against is as it was.
         visible_aabb_query
             .par_iter_mut()
@@ -1011,7 +1011,7 @@ pub fn check_visibility_gpu_culling(
 fn mark_newly_hidden_entities_invisible(
     mut view_visibilities: Query<&mut ViewVisibility, Without<NoCpuCulling>>,
 ) {
-    // bevy-render-targets patch: see `SERIAL_BELOW`.
+    // mythics-engine patch: see `SERIAL_BELOW`.
     if few_rows(view_visibilities.iter().size_hint()) {
         for mut view_visibility in &mut view_visibilities {
             if view_visibility.as_ref().was_visible_now_hidden() {

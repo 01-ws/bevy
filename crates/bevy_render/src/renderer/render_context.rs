@@ -31,7 +31,7 @@ struct PendingCommandBuffersInner {
 
 enum PendingCommandBuffer {
     Buffer(CommandBuffer),
-    /// bevy-render-targets patch: an encoder whose finishing was begun on the
+    /// mythics-engine patch: an encoder whose finishing was begun on the
     /// pool when it joined the frame's list ([`FRAME_ENCODERS_ARE_FINISHED`]).
     #[cfg(not(target_arch = "wasm32"))]
     Finishing(bevy_tasks::Task<CommandBuffer>),
@@ -64,7 +64,7 @@ impl PendingCommandBuffers {
     }
 
     fn append(&mut self, commands: &mut Vec<PendingCommandBuffer>) {
-        // bevy-render-targets patch: an encoder is finished from the moment
+        // mythics-engine patch: an encoder is finished from the moment
         // its system is done with it.
         #[cfg(not(target_arch = "wasm32"))]
         if FRAME_ENCODERS_ARE_FINISHED.load(core::sync::atomic::Ordering::Relaxed)
@@ -85,7 +85,7 @@ impl PendingCommandBuffers {
             #[cfg(feature = "trace")]
             name: name.into(),
         };
-        // bevy-render-targets patch: as in `append`.
+        // mythics-engine patch: as in `append`.
         #[cfg(not(target_arch = "wasm32"))]
         let command = if FRAME_ENCODERS_ARE_FINISHED.load(core::sync::atomic::Ordering::Relaxed)
             == ENCODERS_FINISHED_AS_THEY_CLOSE
@@ -109,7 +109,7 @@ impl PendingCommandBuffers {
             finish_sequential(commands)
         }
 
-        // bevy-render-targets patch: when the frame's encoders are finished.
+        // mythics-engine patch: when the frame's encoders are finished.
         #[cfg(not(target_arch = "wasm32"))]
         {
             // Every encoder's finishing begun already, or to be done in turn:
@@ -151,7 +151,7 @@ impl PendingCommandBuffers {
     }
 }
 
-/// bevy-render-targets patch: when the frame's command encoders are finished.
+/// mythics-engine patch: when the frame's command encoders are finished.
 ///
 /// `wgpu` writes a pass down for the driver when its encoder is finished, not
 /// when the pass is recorded, so finishing is where most of an encoder's cost
@@ -222,7 +222,7 @@ fn finish_parallel(
                 PendingCommandBuffer::Buffer(command_buffer) => {
                     command_buffers.push((index, command_buffer));
                 }
-                // bevy-render-targets patch: begun earlier; waited for here.
+                // mythics-engine patch: begun earlier; waited for here.
                 PendingCommandBuffer::Finishing(task) => {
                     scope.spawn(async move { (index, task.await) });
                 }

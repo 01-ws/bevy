@@ -165,7 +165,7 @@ pub struct DepthOfFieldUniform {
     /// Padding.
     pad_a: u32,
 
-    /// bevy-render-targets patch (CHALLENGES P19): how large the picture the
+    /// mythics-engine patch (CHALLENGES P19): how large the picture the
     /// world was drawn as is, as a share of the picture this pass blurs. See
     /// `scale_depth_of_field_to_main_pass`.
     depth_share: Vec2,
@@ -211,7 +211,7 @@ impl Plugin for DepthOfFieldPlugin {
             .init_resource::<DepthOfFieldGlobalBindGroup>()
             .add_systems(RenderStartup, init_dof_global_bind_group_layout)
             .add_systems(ExtractSchedule, extract_depth_of_field_settings)
-            // bevy-render-targets patch (CHALLENGES P19).
+            // mythics-engine patch (CHALLENGES P19).
             .add_systems(
                 Render,
                 scale_depth_of_field_to_main_pass.in_set(RenderSystems::PrepareViews),
@@ -667,7 +667,7 @@ impl SyncComponent<RenderApp> for DepthOfField {
     );
 }
 
-/// bevy-render-targets patch (CHALLENGES P19). A view with a
+/// mythics-engine patch (CHALLENGES P19). A view with a
 /// [`MainPassResolutionOverride`] draws the world, and so its depth, into the
 /// top-left corner of its textures; whatever set the override (an upscaler)
 /// then fills the view's whole picture from that corner. Depth of field runs

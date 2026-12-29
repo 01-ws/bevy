@@ -103,7 +103,7 @@ fn main(in: FullscreenVertexOutput) -> RenderSkyOutput {
     return sky_or_thing(in.uv, depth);
 }
 
-// bevy-render-targets patch: on a multisampled view each sample is given what its own depth
+// mythics-engine patch: on a multisampled view each sample is given what its own depth
 // asks for. Upstream reads the first sample for the whole pixel: where that one is sky the
 // sky is drawn over the samples that hold a thing, and where it is a thing the samples that are
 // sky get only the air before that thing, so an edge against the sky is not anti-aliased and
@@ -121,7 +121,7 @@ fn main(
     return sky_or_thing(in.uv, depth);
 }
 
-// bevy-render-targets patch: the same picture with the shader run once a pixel, in two draws
+// mythics-engine patch: the same picture with the shader run once a pixel, in two draws
 // of one pass that has the view's depth as a read-only attachment. This one is tested
 // greater-or-equal at depth 0, which only the samples that are sky pass (0 is the far plane,
 // and what a sample holds where nothing was drawn).
@@ -133,7 +133,7 @@ fn main(in: FullscreenVertexOutput) -> RenderSkyOutput {
     return sky_output(air_of_sky(in.uv, ray_dir_ws, sun_radiance));
 }
 
-// bevy-render-targets patch: and this one is tested less at depth 0, which the samples that
+// mythics-engine patch: and this one is tested less at depth 0, which the samples that
 // hold a thing pass. They are all given one value: the air before the thing where their depths
 // are within a fiftieth of each other (one surface, and far finer than the table read), else
 // the mean of what each of them asks for. The light the air adds is then the same after the

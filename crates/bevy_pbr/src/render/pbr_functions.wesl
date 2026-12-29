@@ -21,7 +21,7 @@ import package::{
 };
 import package::render::mesh_view_bindings::globals;
 import package::render::view_transformations::{position_world_to_ndc};
-import bevy_render::maths::{E, powsafe};
+import bevy_render::maths::{E, PI, powsafe};
 
 @if(STANDARD_MATERIAL_SPECULAR_TRANSMISSION) import package::transmission;
 
@@ -322,7 +322,133 @@ fn calculate_contact_shadow(
     return 1.0;
 }
 
-@if(!PREPASS_FRAGMENT)
+/// mythics-engine patch (`PlainLight`): the light of a matte surface of this
+/// colour. What it would mirror is a grey share of what falls on it, about
+/// what a rough surface sends back, so that nothing darkens for being lit the
+/// short way.
+@if(!PREPASS_FRAGMENT && PLAIN_LIGHT && !STANDARD_MATERIAL_SPECULAR_TRANSMISSION)
+fn apply_pbr_lighting(
+    in: pbr_types::PbrInput,
+) -> vec4<f32> {
+    return apply_plain_lighting(in);
+}
+
+/// How much of a light reaches a surface whose normal makes this cosine with
+/// it, where the surface lets this share through from its far side.
+@if(!PREPASS_FRAGMENT && PLAIN_LIGHT)
+fn plain_share(cosine: f32, lets_through: f32) -> f32 {
+    return select(-cosine * lets_through, cosine * (1.0 - lets_through), cosine >= 0.0);
+}
+
+/// What `apply_pbr_lighting` is with `PLAIN_LIGHT`; by its own name for a
+/// shader that is seen through (water) and wants the short way all the same.
+@if(!PREPASS_FRAGMENT && PLAIN_LIGHT)
+fn apply_plain_lighting(
+    in: pbr_types::PbrInput,
+) -> vec4<f32> {
+    let base = in.material.base_color;
+    // Half of what it mirrors head on, by its own reflectance.
+    let mirrors = 0.08 * in.material.reflectance * in.material.reflectance;
+    let sent_back = base.rgb + mirrors;
+    let P = in.world_position.xyz;
+    let N = in.N;
+
+    let view_z = dot(vec4<f32>(
+        view_bindings::view.view_from_world[0].z,
+        view_bindings::view.view_from_world[1].z,
+        view_bindings::view.view_from_world[2].z,
+        view_bindings::view.view_from_world[3].z
+    ), in.world_position);
+    let cluster_index = clustering::view_fragment_cluster_index(in.frag_coord.xy, view_z, in.is_orthographic);
+    var ranges = clustering::unpack_clusterable_object_index_ranges(cluster_index);
+    let takes_shadows = (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u;
+
+    // A leaf lets light through: that share of what falls on its far side
+    // comes out on this one, and is not sent back by the other.
+    var lets_through = 0.0;
+    @if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION)
+    lets_through = in.material.diffuse_transmission;
+
+    // What falls on it, over pi.
+    var falls = vec3<f32>(0.0);
+
+    // Lamps: the point lights, then the spot lights.
+    for (var i: u32 = ranges.first_point_light_index_offset;
+            i < ranges.first_rect_light_index_offset;
+            i = i + 1u) {
+        let light_id = clustering::get_clusterable_object_id(i);
+        let light = &view_bindings::clustered_lights.data[light_id];
+        let to_light = (*light).position_radius.xyz - P;
+        let distance_square = dot(to_light, to_light);
+        let L = to_light * inverseSqrt(max(distance_square, 0.0001));
+        var share = plain_share(dot(N, L), lets_through)
+            * lighting::getDistanceAttenuation(distance_square, (*light).color_inverse_square_range.w);
+        let spot = i >= ranges.first_spot_light_index_offset;
+        if spot {
+            var spot_dir = vec3<f32>((*light).light_custom_data.x, 0.0, (*light).light_custom_data.y);
+            spot_dir.y = sqrt(max(0.0, 1.0 - spot_dir.x * spot_dir.x - spot_dir.z * spot_dir.z));
+            if ((*light).flags & mesh_view_types::POINT_LIGHT_FLAGS_SPOT_LIGHT_Y_NEGATIVE) != 0u {
+                spot_dir.y = -spot_dir.y;
+            }
+            let cone = saturate(dot(-spot_dir, L) * (*light).light_custom_data.z + (*light).light_custom_data.w);
+            share *= cone * cone;
+        }
+        if share > 0.0 && takes_shadows
+                && ((*light).flags & mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
+            if spot {
+                share *= shadows::fetch_spot_shadow(
+                    light_id, in.world_position, in.world_normal, (*light).shadow_map_near_z, in.frag_coord.xy);
+            } else {
+                share *= shadows::fetch_point_shadow(light_id, in.world_position, in.world_normal, in.frag_coord.xy);
+            }
+        }
+        falls += (*light).color_inverse_square_range.rgb * share;
+    }
+
+    // The sun. Nothing is asked of its shadow where it does not reach.
+    let n_directional_lights = view_bindings::lights.n_directional_lights;
+    for (var i: u32 = 0u; i < n_directional_lights; i = i + 1u) {
+        let light = &view_bindings::lights.directional_lights[i];
+        var share = plain_share(dot(N, (*light).direction_to_light.xyz), lets_through);
+        if share > 0.0 && takes_shadows
+                && ((*light).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
+            share *= shadows::fetch_directional_shadow(i, in.world_position, in.world_normal, view_z, in.frag_coord.xy)
+                * in.directional_shadow_factor;
+        }
+        falls += (*light).color.rgb * share;
+    }
+    let direct_light = sent_back * falls / PI;
+
+    // The light from all round: the lightmap, else the volume of light the
+    // place has, else the sky's map; and the ambient light, whose two
+    // readings of Bevy's table are nearly constant for a rough surface.
+    var occlusion = vec3<f32>(1.0);
+    @if(SCREEN_SPACE_AMBIENT_OCCLUSION)
+    occlusion = in.diffuse_occlusion;
+    var indirect_light = vec3<f32>(0.0);
+@if(LIGHTMAP) {
+    indirect_light += in.lightmap_light * base.rgb;
+}
+@if(IRRADIANCE_VOLUME && !LIGHTMAP) {
+    indirect_light += irradiance_volume::irradiance_volume_light(P, N, &ranges) * base.rgb * occlusion;
+}
+@if(ENVIRONMENT_MAP && !LIGHTMAP && !IRRADIANCE_VOLUME) {
+    indirect_light += environment_map::environment_map_light_plain(N) * sent_back * occlusion;
+}
+    @if(LIGHTMAP)
+    let enable_ambient = (view_bindings::lights.ambient_light_flags & mesh_view_types::AMBIENT_LIGHT_FLAGS_AFFECTS_LIGHTMAPPED_MESHES_BIT) != 0u;
+    @else
+    let enable_ambient = true;
+    if (enable_ambient) {
+        indirect_light += (base.rgb * 0.45 + 2.0 * mirrors) * view_bindings::lights.ambient_color.rgb * occlusion;
+    }
+
+    let emissive = in.material.emissive;
+    let emissive_light = emissive.rgb * base.a * mix(1.0, view_bindings::view.exposure, emissive.a);
+    return vec4<f32>(view_bindings::view.exposure * (direct_light + indirect_light) + emissive_light, base.a);
+}
+
+@if(!PREPASS_FRAGMENT && (!PLAIN_LIGHT || STANDARD_MATERIAL_SPECULAR_TRANSMISSION))
 fn apply_pbr_lighting(
     in: pbr_types::PbrInput,
 ) -> vec4<f32> {
@@ -917,6 +1043,12 @@ fn apply_fog(
         return package::render::fog::exponential_squared_fog(fog_params, input_color, distance, scattering);
     } else if fog_params.mode == mesh_view_types::FOG_MODE_ATMOSPHERIC {
         return package::render::fog::atmospheric_fog(fog_params, input_color, distance, scattering);
+    } else if fog_params.mode == mesh_view_types::FOG_MODE_HEIGHT {
+        var towards_sun = 0.0;
+        if view_bindings::lights.n_directional_lights > 0u {
+            towards_sun = dot(view_to_world / max(distance, 0.0001), view_bindings::lights.directional_lights[0].direction_to_light);
+        }
+        return package::render::fog::height_fog(fog_params, input_color, distance, view_to_world.y, towards_sun);
     } else {
         return input_color;
     }

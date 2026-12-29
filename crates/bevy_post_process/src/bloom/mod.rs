@@ -137,7 +137,7 @@ pub fn bloom(
     let view_texture_unsampled = view_target.get_unsampled_color_attachment();
 
     // Create the first downsampling bind group (reads from main texture)
-    // bevy-render-targets patch: bloom's views and first bind group are kept.
+    // mythics-engine patch: bloom's views and first bind group are kept.
     // The one made for this main texture when the bind groups were prepared,
     // where there is one; upstream makes it here each frame.
     let downsampling_first_bind_group = match bind_groups
@@ -298,25 +298,25 @@ pub struct BloomTexture {
     #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
     texture: Vec<CachedTexture>,
     mip_count: u32,
-    /// bevy-render-targets patch: bloom's views and first bind group are
+    /// mythics-engine patch: bloom's views and first bind group are
     /// kept. A view of each mip, made when the texture is. Upstream makes a
     /// view for each of the passes each frame: sixteen with eight mips.
     views: Box<[TextureView]>,
 }
 
-/// bevy-render-targets patch: bloom's views and first bind group are kept.
+/// mythics-engine patch: bloom's views and first bind group are kept.
 /// `false` makes them each frame as upstream does, for one run measured both
 /// ways.
 pub static BLOOM_VIEWS_ARE_KEPT: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(true);
 
 impl BloomTexture {
-    /// bevy-render-targets patch: bloom's views and first bind group are kept
+    /// mythics-engine patch: bloom's views and first bind group are kept
     fn view(&self, base_mip_level: u32) -> &TextureView {
         &self.views[base_mip_level as usize]
     }
 
-    /// bevy-render-targets patch: bloom's views and first bind group are kept
+    /// mythics-engine patch: bloom's views and first bind group are kept
     fn with_views(self) -> Self {
         let views = (0..self.mip_count).map(|mip| self.make_view(mip)).collect();
         Self { views, ..self }
@@ -345,7 +345,7 @@ impl BloomTexture {
             })
     }
 
-    /// bevy-render-targets patch: bloom's views and first bind group are
+    /// mythics-engine patch: bloom's views and first bind group are
     /// kept. Whether this is the texture the cache handed out again.
     #[cfg(any(
         not(feature = "webgl"),
@@ -371,7 +371,7 @@ fn prepare_bloom_textures(
     mut commands: Commands,
     mut texture_cache: ResMut<TextureCache>,
     render_device: Res<RenderDevice>,
-    // bevy-render-targets patch: bloom's views and first bind group are kept
+    // mythics-engine patch: bloom's views and first bind group are kept
     views: Query<(Entity, &ExtractedCamera, &Bloom, Option<&BloomTexture>)>,
 ) {
     let kept_from_frame_to_frame =
@@ -425,7 +425,7 @@ fn prepare_bloom_textures(
                 })
                 .collect();
 
-            // bevy-render-targets patch: bloom's views and first bind group
+            // mythics-engine patch: bloom's views and first bind group
             // are kept. The cache was asked, which keeps the texture; where
             // it is the one held, the component and its views stay.
             if kept_from_frame_to_frame && held.is_some_and(|held| held.holds(&texture, mip_count))
@@ -455,7 +455,7 @@ pub struct BloomBindGroups {
     cache_key: (TextureId, BufferId),
     #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
     cache_key: (Vec<TextureId>, BufferId),
-    /// bevy-render-targets patch: bloom's views and first bind group are
+    /// mythics-engine patch: bloom's views and first bind group are
     /// kept. The view's two main textures, lower id first, which
     /// `downsampling_first` was made for.
     main_textures: Option<[TextureViewId; 2]>,
@@ -478,7 +478,7 @@ fn prepare_bloom_bind_groups(
         Entity,
         &BloomTexture,
         Option<&BloomBindGroups>,
-        // bevy-render-targets patch: bloom's views and first bind group are kept
+        // mythics-engine patch: bloom's views and first bind group are kept
         Option<&ViewTarget>,
     )>,
     uniforms: Res<ComponentUniforms<BloomUniforms>>,
@@ -489,7 +489,7 @@ fn prepare_bloom_bind_groups(
         BLOOM_VIEWS_ARE_KEPT.load(core::sync::atomic::Ordering::Relaxed);
 
     for (entity, bloom_texture, bloom_bind_groups, view_target) in &views {
-        // bevy-render-targets patch: bloom's views and first bind group are
+        // mythics-engine patch: bloom's views and first bind group are
         // kept. The two main textures in one order whichever is current.
         let main_views = view_target
             .filter(|_| kept_from_frame_to_frame)
@@ -528,7 +528,7 @@ fn prepare_bloom_bind_groups(
             continue;
         }
 
-        // bevy-render-targets patch: bloom's views and first bind group are kept
+        // mythics-engine patch: bloom's views and first bind group are kept
         let downsampling_first = match main_views {
             Some(main_views) => main_views.map(|main_view| {
                 Some((

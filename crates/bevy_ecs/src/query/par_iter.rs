@@ -103,7 +103,7 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryParIter<'w, 's, D, F> {
         #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
         {
             let thread_count = bevy_tasks::ComputeTaskPool::get().thread_num();
-            // bevy-render-targets patch: one batch is run where it is.
+            // mythics-engine patch: one batch is run where it is.
             if thread_count <= 1 || self.is_one_batch() {
                 let init = init();
                 // SAFETY: See the safety comment above.
@@ -131,7 +131,7 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryParIter<'w, 's, D, F> {
         }
     }
 
-    /// bevy-render-targets patch: one batch is run where it is.
+    /// mythics-engine patch: one batch is run where it is.
     ///
     /// Whether all the rows there are to look at are no more than the least a
     /// batch may hold. They would be handed to the pool as one task, or as one
