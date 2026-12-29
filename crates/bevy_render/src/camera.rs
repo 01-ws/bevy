@@ -509,6 +509,31 @@ pub fn extract_cameras(
 ) {
     main_pass_formats.clear();
     let primary_window = primary_window.iter().next();
+
+    // mythics-engine patch: scene colour in 32 bits. Cameras that draw into one
+    // picture (one after the other on the same target, the later over what the
+    // earlier drew) share its texture only while its format is the same for all:
+    // where one of them needs the 64, they all have them.
+    let needs_all_64 = |msaa: Option<&Msaa>,
+                        temporal_jitter: Option<&TemporalJitter>,
+                        usages: Option<&CameraMainTextureUsages>| {
+        !msaa.is_some_and(|msaa| msaa.samples() > 1)
+            && (temporal_jitter.is_some()
+                || usages.is_some_and(|usages| {
+                    usages.0.contains(wgpu::TextureUsages::STORAGE_BINDING)
+                }))
+    };
+    let mut pictures_in_64: Vec<(Option<NormalizedRenderTarget>, u32)> = Vec::new();
+    for (_, _, camera, render_target, _, _, _, _, settings) in query.iter() {
+        let ((hdr, usages, msaa), _, _, _, temporal_jitter, ..) = settings;
+        if hdr && camera.is_active && needs_all_64(msaa, temporal_jitter, usages) {
+            pictures_in_64.push((
+                render_target.normalize(primary_window),
+                msaa.map_or(Msaa::default().samples(), Msaa::samples),
+            ));
+        }
+    }
+
     type ExtractedCameraComponents = (
         ExtractedCamera,
         ExtractedView,
@@ -621,11 +646,12 @@ pub fn extract_cameras(
                 // camera has no need of 64 and the device can draw into it.
                 hdr_scene_colour(
                     camera,
-                    msaa.is_some_and(|msaa| msaa.samples() > 1),
-                    temporal_jitter.is_some(),
-                    main_texture_usages.is_some_and(|usages| {
-                        usages.0.contains(wgpu::TextureUsages::STORAGE_BINDING)
-                    }),
+                    needs_all_64(msaa, temporal_jitter, main_texture_usages)
+                        || pictures_in_64.iter().any(|(target, samples)| {
+                            *target == render_target.normalize(primary_window)
+                                && *samples
+                                    == msaa.map_or(Msaa::default().samples(), Msaa::samples)
+                        }),
                 )
             } else if compositing_space.is_some_and(|s| *s == CompositingSpace::Srgb) {
                 TextureFormat::Rgba8Unorm
@@ -1246,7 +1272,8 @@ mod tests {
 /// whose picture is written by a shader (an upscaler, Solari: the 32 are no
 /// storage format), or that is averaged over frames (its jitter says so), where
 /// the coarse steps would add up. None of these is multisampled, so a camera that
-/// is has the 32, whatever an upscaler left on it. Every other has them too: 4% of the frame on
+/// is has the 32, whatever an upscaler left on it. Cameras that draw into one
+/// picture have one format, the 64 where any of them needs it. Every other has them too: 4% of the frame on
 /// the Iris Xe and 6% on the A18 Pro, at 1920x1080 with MSAA 4x. `false` is
 /// upstream's format for all. Read each frame: a view changes format the frame
 /// after this changes.
@@ -1258,12 +1285,7 @@ pub static HDR_SCENE_COLOUR_IN_32_BITS: core::sync::atomic::AtomicBool =
 pub(crate) static RG11B10_IS_RENDERABLE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-fn hdr_scene_colour(
-    camera: &Camera,
-    multisampled: bool,
-    jittered: bool,
-    written_by_a_shader: bool,
-) -> TextureFormat {
+fn hdr_scene_colour(camera: &Camera, needs_all_64: bool) -> TextureFormat {
     use core::sync::atomic::Ordering::Relaxed;
     let has_an_alpha = matches!(
         camera.output_mode,
@@ -1275,7 +1297,7 @@ fn hdr_scene_colour(
     if HDR_SCENE_COLOUR_IN_32_BITS.load(Relaxed)
         && RG11B10_IS_RENDERABLE.load(Relaxed)
         && !has_an_alpha
-        && (multisampled || !jittered && !written_by_a_shader)
+        && !needs_all_64
     {
         TextureFormat::Rg11b10Ufloat
     } else {
