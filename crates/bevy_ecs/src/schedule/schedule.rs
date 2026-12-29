@@ -396,6 +396,8 @@ pub struct Schedule {
     executable: SystemSchedule,
     executor: Box<dyn SystemExecutor>,
     executor_initialized: bool,
+    // mythics-engine patch: spans for the profiler.
+    site: mythics_patches::spans::Site,
 }
 
 #[derive(ScheduleLabel, Hash, PartialEq, Eq, Debug, Clone)]
@@ -420,6 +422,7 @@ impl Schedule {
             executable: SystemSchedule::new(),
             executor: default_executor(),
             executor_initialized: false,
+            site: mythics_patches::spans::Site::new(),
         };
         // Call `set_build_settings` to add any default build passes
         this.set_build_settings(Default::default());
@@ -571,6 +574,13 @@ impl Schedule {
     pub fn run(&mut self, world: &mut World) {
         #[cfg(feature = "trace")]
         let _span = info_span!("schedule", name = ?self.label).entered();
+        // mythics-engine patch: spans for the profiler.
+        let label = self.label;
+        let _timed = mythics_patches::spans::enter(
+            &self.site,
+            mythics_patches::spans::Kind::Schedule,
+            || alloc::format!("{label:?}"),
+        );
 
         world.check_change_ticks();
         self.initialize(world).unwrap_or_else(|e| {

@@ -33,6 +33,8 @@ struct DiagnosticsRecorderInternal {
     current_frame: Mutex<FrameData>,
     submitted_frames: Vec<FrameData>,
     finished_frames: Vec<FrameData>,
+    // mythics-engine patch: whether this frame's passes are timed.
+    on: bool,
     #[cfg(feature = "tracing-tracy")]
     tracy_gpu_context: Option<tracy_client::GpuContext>,
 }
@@ -70,10 +72,19 @@ impl DiagnosticsRecorder {
                 )),
                 submitted_frames: Vec::new(),
                 finished_frames: Vec::new(),
+                on: true,
                 #[cfg(feature = "tracing-tracy")]
                 tracy_gpu_context,
             },
         ))
+    }
+
+    /// mythics-engine patch: the passes are timed while that is asked for.
+    ///
+    /// Whether this frame's passes are timed, as `mythics_patches::spans::time_passes` had it
+    /// when the frame began: one answer for the whole of a frame.
+    pub fn is_on(&self) -> bool {
+        self.0.on
     }
 
     fn current_frame_mut(&mut self) -> &mut FrameData {
@@ -98,6 +109,7 @@ impl DiagnosticsRecorder {
             }
         }
 
+        internal.on = mythics_patches::spans::passes_are_timed();
         self.current_frame_mut().begin();
     }
 
@@ -105,6 +117,10 @@ impl DiagnosticsRecorder {
     ///
     /// Should be called before [`DiagnosticsRecorder::finish_frame`].
     pub fn resolve(&mut self, encoder: &mut CommandEncoder) {
+        // mythics-engine patch: the passes are timed while that is asked for.
+        if !self.is_on() {
+            return;
+        }
         self.current_frame_mut().resolve(encoder);
     }
 
@@ -119,6 +135,10 @@ impl DiagnosticsRecorder {
         device: &RenderDevice,
         callback: impl FnOnce(RenderDiagnostics) + Send + Sync + 'static,
     ) {
+        // mythics-engine patch: the passes are timed while that is asked for.
+        if !self.is_on() {
+            return;
+        }
         #[cfg(feature = "tracing-tracy")]
         let tracy_gpu_context = self.0.tracy_gpu_context.clone();
 
@@ -162,6 +182,10 @@ impl RecordDiagnostics for DiagnosticsRecorder {
             buffer.buffer().usage().contains(BufferUsages::COPY_SRC),
             "DiagnosticsRecorder::record_f32 buffer must have BufferUsages::COPY_SRC"
         );
+        // mythics-engine patch: the passes are timed while that is asked for.
+        if !self.is_on() {
+            return;
+        }
 
         self.current_frame_lock()
             .record_value(command_encoder, buffer, name.into(), true);
@@ -180,25 +204,45 @@ impl RecordDiagnostics for DiagnosticsRecorder {
             buffer.buffer().usage().contains(BufferUsages::COPY_SRC),
             "DiagnosticsRecorder::record_u32 buffer must have BufferUsages::COPY_SRC"
         );
+        // mythics-engine patch: the passes are timed while that is asked for.
+        if !self.is_on() {
+            return;
+        }
 
         self.current_frame_lock()
             .record_value(command_encoder, buffer, name.into(), false);
     }
 
     fn begin_time_span<E: WriteTimestamp>(&self, encoder: &mut E, span_name: Cow<'static, str>) {
+        // mythics-engine patch: the passes are timed while that is asked for.
+        if !self.is_on() {
+            return;
+        }
         self.current_frame_lock()
             .begin_time_span(encoder, span_name);
     }
 
     fn end_time_span<E: WriteTimestamp>(&self, encoder: &mut E) {
+        // mythics-engine patch: the passes are timed while that is asked for.
+        if !self.is_on() {
+            return;
+        }
         self.current_frame_lock().end_time_span(encoder);
     }
 
     fn begin_pass_span<P: Pass>(&self, pass: &mut P, span_name: Cow<'static, str>) {
+        // mythics-engine patch: the passes are timed while that is asked for.
+        if !self.is_on() {
+            return;
+        }
         self.current_frame_lock().begin_pass(pass, span_name);
     }
 
     fn end_pass_span<P: Pass>(&self, pass: &mut P) {
+        // mythics-engine patch: the passes are timed while that is asked for.
+        if !self.is_on() {
+            return;
+        }
         self.current_frame_lock().end_pass(pass);
     }
 }
@@ -232,6 +276,8 @@ struct FrameData {
     value_buffers: Vec<(Buffer, Cow<'static, str>, bool)>,
     is_mapped: Arc<AtomicBool>,
     callback: Option<Box<dyn FnOnce(RenderDiagnostics) + Send + Sync + 'static>>,
+    // mythics-engine patch: spans for the profiler. When the frame was handed over.
+    handed: u64,
     #[cfg(feature = "tracing-tracy")]
     tracy_gpu_context: Option<tracy_client::GpuContext>,
 }
@@ -308,6 +354,7 @@ impl FrameData {
             value_buffers: Vec::new(),
             is_mapped: Arc::new(AtomicBool::new(false)),
             callback: None,
+            handed: 0,
             #[cfg(feature = "tracing-tracy")]
             tracy_gpu_context,
         }
@@ -557,6 +604,7 @@ impl FrameData {
         };
 
         self.callback = Some(Box::new(callback));
+        self.handed = mythics_patches::spans::now();
 
         let is_mapped = self.is_mapped.clone();
         read_buffer.slice(..).map_async(MapMode::Read, move |res| {
@@ -601,6 +649,38 @@ impl FrameData {
             .collect::<Vec<u64>>();
 
         let mut diagnostics = Vec::new();
+
+        // mythics-engine patch: spans for the profiler. When each pass began and ended, which
+        // the diagnostics, a length for each name, do not keep.
+        if mythics_patches::spans::recording() {
+            let ran: Vec<_> = self
+                .closed_spans
+                .iter()
+                .filter_map(|span| {
+                    let begin = timestamps[span.begin_timestamp_index? as usize];
+                    let end = timestamps[span.end_timestamp_index? as usize];
+                    (begin > 0 && end >= begin).then_some((span, begin, end))
+                })
+                .collect();
+            if let Some(first) = ran.iter().map(|(_, begin, _)| *begin).min() {
+                let nanos = |ticks: u64| (ticks as f64 * f64::from(timestamp_period_ns)) as u64;
+                let passes = ran
+                    .iter()
+                    .map(|(span, begin, end)| mythics_patches::spans::CardPass {
+                        label: mythics_patches::spans::label_of(
+                            mythics_patches::spans::Kind::Pass,
+                            &self.path_components[span.path_range.clone()].join("/"),
+                        ),
+                        begin: nanos(begin - first),
+                        took: nanos(end - begin),
+                    })
+                    .collect();
+                mythics_patches::spans::hand_card(mythics_patches::spans::CardFrame {
+                    handed: self.handed,
+                    passes,
+                });
+            }
+        }
 
         for span in &self.closed_spans {
             if let (Some(begin), Some(end)) = (span.begin_instant, span.end_instant) {

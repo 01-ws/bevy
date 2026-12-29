@@ -261,6 +261,8 @@ impl Plugin for PipelinedRenderingPlugin {
                 let mut awake = Awake::default();
                 loop {
                     let since = bevy_platform::time::Instant::now();
+                    // mythics-engine patch: spans for the profiler.
+                    let waiting = mythics_patches::spans::part("wait: for the main world");
                     let handed = awake.wait(&app_to_render_receiver, || {});
                     // run a scope here to allow main world to use this thread while it's waiting for the render app
                     let sent_app = match handed {
@@ -272,6 +274,7 @@ impl Plugin for PipelinedRenderingPlugin {
                             .pop(),
                     };
                     awake.waited(since.elapsed());
+                    drop(waiting);
                     let Some(Ok(mut render_app)) = sent_app else {
                         break;
                     };
@@ -280,6 +283,7 @@ impl Plugin for PipelinedRenderingPlugin {
                         #[cfg(feature = "trace")]
                         let _sub_app_span =
                             bevy_log::info_span!("sub app", name = ?RenderApp).entered();
+                        let _timed = mythics_patches::spans::part("sub app: RenderApp");
                         render_app.update();
                     }
 
@@ -303,6 +307,7 @@ fn renderer_extract(app_world: &mut World, _world: &mut World) {
             // while we wait for the render world to be received.
             // mythics-engine patch: the two threads wait awake for a moment, and those
             // tasks are run meanwhile.
+            let waiting = mythics_patches::spans::part("wait: for the render world");
             let since = bevy_platform::time::Instant::now();
             let ticker = main_thread_executor.0.ticker();
             let handed = render_channels
@@ -325,7 +330,10 @@ fn renderer_extract(app_world: &mut World, _world: &mut World) {
                     .unwrap(),
             };
             render_channels.awake.waited(since.elapsed());
+            drop(waiting);
             if let Some(mut render_app) = handed {
+                // mythics-engine patch: spans for the profiler.
+                let _timed = mythics_patches::spans::part("sub app: RenderExtractApp");
                 render_app.extract(world);
 
                 render_channels.send_blocking(render_app);

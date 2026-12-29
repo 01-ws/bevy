@@ -37,7 +37,7 @@ enum PendingCommandBuffer {
     Finishing(bevy_tasks::Task<CommandBuffer>),
     Encoder {
         encoder: CommandEncoder,
-        #[cfg(feature = "trace")]
+        // mythics-engine patch: the profiler names it whether or not Bevy traces.
         name: Cow<'static, str>,
     },
 }
@@ -77,12 +77,8 @@ impl PendingCommandBuffers {
     }
 
     pub fn push_encoder(&mut self, encoder: CommandEncoder, name: impl Into<Cow<'static, str>>) {
-        #[cfg(not(feature = "trace"))]
-        let _ = name;
-
         let command = PendingCommandBuffer::Encoder {
             encoder,
-            #[cfg(feature = "trace")]
             name: name.into(),
         };
         // mythics-engine patch: as in `append`.
@@ -100,6 +96,8 @@ impl PendingCommandBuffers {
     pub fn finish(&mut self) -> impl Iterator<Item = CommandBuffer> {
         #[cfg(feature = "trace")]
         let _finish_command_buffers_span = info_span!("finish_command_buffers").entered();
+        // mythics-engine patch: spans for the profiler.
+        let _timed = mythics_patches::spans::part("finish_command_buffers");
 
         self.0.finished_any |= !self.0.commands.is_empty();
         let commands = self.0.commands.drain(..);
@@ -178,17 +176,24 @@ pub const ENCODERS_FINISHED_IN_TURN: u8 = 1;
 /// Each from the moment its system is done with it, on the pool.
 pub const ENCODERS_FINISHED_AS_THEY_CLOSE: u8 = 2;
 
+/// mythics-engine patch: spans for the profiler. An encoder is finished on a thread of the
+/// pool, so whose it is has to be said with it.
+fn finishing(name: &str) -> Option<mythics_patches::spans::Span> {
+    mythics_patches::spans::recording()
+        .then(|| mythics_patches::spans::part(&alloc::format!("finish_command_buffer: {name}")))
+}
+
 /// `command` with its finishing begun on the pool, if it is an encoder.
 #[cfg(not(target_arch = "wasm32"))]
 fn begun(command: PendingCommandBuffer) -> PendingCommandBuffer {
     match command {
         PendingCommandBuffer::Encoder {
             encoder,
-            #[cfg(feature = "trace")]
             name,
         } => PendingCommandBuffer::Finishing(ComputeTaskPool::get().spawn(async move {
             #[cfg(feature = "trace")]
             let _span = info_span!("finish_command_buffer", system = name.as_ref()).entered();
+            let _timed = finishing(&name);
             encoder.finish()
         })),
         other => other,
@@ -228,13 +233,13 @@ fn finish_parallel(
                 }
                 PendingCommandBuffer::Encoder {
                     encoder,
-                    #[cfg(feature = "trace")]
                     name,
                 } => {
                     scope.spawn(async move {
                         #[cfg(feature = "trace")]
                         let _span =
                             info_span!("finish_command_buffer", system = name.as_ref()).entered();
+                        let _timed = finishing(&name);
                         (index, encoder.finish())
                     });
                 }
@@ -261,7 +266,6 @@ impl RenderContextStateInner {
         if let Some(encoder) = self.command_encoder.take() {
             self.commands.push(PendingCommandBuffer::Encoder {
                 encoder,
-                #[cfg(feature = "trace")]
                 name: "RenderContextState::flush_encoder".into(),
             });
         }
@@ -313,7 +317,6 @@ impl SystemBuffer for RenderContextState {
 
         inner.flush_encoder();
 
-        #[cfg(feature = "trace")]
         for command in &mut inner.commands {
             if let PendingCommandBuffer::Encoder { name, .. } = command {
                 *name = _system_meta.name().clone().into();
