@@ -24,7 +24,7 @@ use bevy_light::cluster::assign::{calculate_cluster_factors, ClusterableObjectTy
 use bevy_light::SunDisk;
 use bevy_light::{
     spot_light_clip_from_view, spot_light_world_from_view, AmbientLight, CascadeShadowConfig,
-    Cascades, DirectionalLight, DirectionalLightShadowMap, GlobalAmbientLight, PointLight,
+    Cascades, DirectionalLight, DirectionalLightShadowMap, GlobalAmbientLight, KeptShadowMap, PointLight,
     PointLightShadowMap, RectLight, ShadowFilteringMethod, SpotLight, VolumetricLight,
 };
 use bevy_log::warn_once;
@@ -127,6 +127,8 @@ pub struct ExtractedDirectionalLight {
     pub soft_shadow_size: Option<f32>,
     /// True if this light is using two-phase occlusion culling.
     pub occlusion_culling: bool,
+    /// mythics-engine patch: a sun's shadow map that is kept, by the number of its drawing.
+    pub kept_drawing: Option<u32>,
     pub sun_disk_angular_size: f32,
     pub sun_disk_intensity: f32,
 }
@@ -398,6 +400,8 @@ pub fn extract_lights(
                 Option<&VolumetricLight>,
                 Has<OcclusionCulling>,
                 Option<&SunDisk>,
+                // mythics-engine patch: a sun's shadow map that is kept
+                Option<&KeptShadowMap>,
             ),
             (
                 Without<SpotLight>,
@@ -752,6 +756,7 @@ pub fn extract_lights(
         volumetric_light,
         occlusion_culling,
         sun_disk,
+        kept,
     ) in &directional_lights
     {
         if !view_visibility.get() {
@@ -882,6 +887,7 @@ pub fn extract_lights(
             cascades: extracted_cascades,
             frusta: extracted_frusta,
             occlusion_culling,
+            kept_drawing: kept.map(KeptShadowMap::drawing),
             sun_disk_angular_size: sun_disk.unwrap_or_default().angular_size,
             sun_disk_intensity: sun_disk.unwrap_or_default().intensity,
         };
@@ -1032,6 +1038,17 @@ pub struct ViewLightsUniformOffset {
 pub struct LightMeta {
     pub view_gpu_lights: DynamicUniformBuffer<GpuLights>,
 }
+
+/// mythics-engine patch: on the view of a shadow map whose texture still holds
+/// what would be drawn into it ([`KeptShadowMap`]). It is neither culled for
+/// nor drawn in this frame.
+#[derive(Component)]
+pub struct ShadowMapIsKept;
+
+/// mythics-engine patch: what each kept shadow map was last drawn as: the
+/// number of the drawing, the texture and its layer.
+#[derive(Default)]
+pub struct KeptShadowMapsDrawn(HashMap<RetainedViewEntity, (u32, bevy_render::render_resource::TextureId, u32)>);
 
 #[derive(Component)]
 pub enum LightEntity {
@@ -1199,6 +1216,7 @@ pub fn prepare_lights(
         mut live_shadow_mapping_lights,
         mut held_shadow_layers,
         mut kept_shadow_array_views,
+        mut kept_shadow_maps_drawn,
     ): (
         Local<bool>,
         Local<bool>,
@@ -1208,6 +1226,8 @@ pub fn prepare_lights(
         Local<HeldShadowLayers>,
         // mythics-engine patch: the shadow maps' array views are kept
         Local<KeptShadowArrayViews>,
+        // mythics-engine patch: a sun's shadow map that is kept
+        Local<KeptShadowMapsDrawn>,
     ),
     (
         mut point_lights,
@@ -2131,6 +2151,7 @@ pub fn prepare_lights(
                     None,
                 );
 
+                let layer = directional_depth_texture_array_index;
                 directional_depth_texture_array_index += 1;
 
                 let mut frustum = *frustum;
@@ -2176,6 +2197,20 @@ pub fn prepare_lights(
                     },
                     (*light_render_layers).clone(),
                 ));
+
+                // mythics-engine patch: a sun's shadow map that is kept
+                let drawing = light
+                    .kept_drawing
+                    .map(|drawing| (drawing, directional_light_depth_texture.texture.id(), layer));
+                let before = match drawing {
+                    Some(drawing) => kept_shadow_maps_drawn.0.insert(retained_view_entity, drawing),
+                    None => kept_shadow_maps_drawn.0.remove(&retained_view_entity),
+                };
+                if drawing.is_some() && drawing == before {
+                    commands.entity(view_light_entity).insert(ShadowMapIsKept);
+                } else {
+                    commands.entity(view_light_entity).remove::<ShadowMapIsKept>();
+                }
 
                 if !matches!(gpu_preprocessing_mode, GpuPreprocessingMode::Culling) {
                     commands.entity(view_light_entity).insert(NoIndirectDrawing);
@@ -2273,6 +2308,8 @@ pub fn prepare_lights(
         }
     }
 
+    // mythics-engine patch: a sun's shadow map that is kept
+    kept_shadow_maps_drawn.0.retain(|entity, _| live_shadow_mapping_lights.contains(entity));
     shadow_render_phases.retain(|entity, _| live_shadow_mapping_lights.contains(entity));
     light_key_cache.retain(|entity, _| live_shadow_mapping_lights.contains(entity));
     specialized_shadow_material_pipeline_cache
@@ -3108,14 +3145,18 @@ pub static PER_VIEW_SHADOW_PASS_SKIPS_EMPTY: core::sync::atomic::AtomicBool =
 pub fn per_view_shadow_pass<const IS_LATE: bool>(
     world: &World,
     view: ViewQuery<&ViewLightEntities>,
-    view_light_query: Query<(
-        &ShadowView,
-        &ExtractedView,
-        Has<OcclusionCulling>,
-        Has<PreprocessBindGroups>,
-        Has<SkipGpuPreprocess>,
-        Has<NoIndirectDrawing>,
-    )>,
+    // mythics-engine patch: a sun's shadow map that is kept is not drawn.
+    view_light_query: Query<
+        (
+            &ShadowView,
+            &ExtractedView,
+            Has<OcclusionCulling>,
+            Has<PreprocessBindGroups>,
+            Has<SkipGpuPreprocess>,
+            Has<NoIndirectDrawing>,
+        ),
+        Without<ShadowMapIsKept>,
+    >,
     shadow_render_phases: Res<ViewBinnedRenderPhases<Shadow>>,
     preprocess_pipelines: Option<Res<PreprocessPipelines>>,
     build_indirect_params_bind_groups: Option<Res<BuildIndirectParametersBindGroups>>,

@@ -217,7 +217,8 @@ pub fn validate_shadow_map_size(mut shadow_map: ResMut<DirectionalLightShadowMap
 pub fn update_directional_light_frusta(
     mut views: Query<
         (
-            &Cascades,
+            // mythics-engine patch: a sun's shadow map that is kept
+            Ref<Cascades>,
             &DirectionalLight,
             &ViewVisibility,
             &mut CascadesFrusta,
@@ -233,6 +234,11 @@ pub fn update_directional_light_frusta(
         // so if shadow mapping is disabled for this light, then the frustum is
         // not needed.
         if !directional_light.shadow_maps_enabled || !visibility.get() {
+            continue;
+        }
+        // mythics-engine patch: a sun's shadow map that is kept. Upstream's cascades
+        // are other ones in every frame.
+        if !cascades.is_changed() && frusta.frusta.len() == cascades.cascades.len() {
             continue;
         }
 

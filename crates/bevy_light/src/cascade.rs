@@ -2,11 +2,13 @@
 
 use bevy_camera::{Camera, Projection};
 use bevy_ecs::{entity::EntityHashMap, prelude::*};
-use bevy_math::{ops, Mat4, Vec3A, Vec4};
+use bevy_math::{ops, Mat4, Quat, Vec3, Vec3A, Vec4};
+use bevy_mesh::Mesh3d;
+use bevy_time::{Real, Time};
 use bevy_reflect::prelude::*;
 use bevy_transform::components::GlobalTransform;
 
-use crate::{DirectionalLight, DirectionalLightShadowMap};
+use crate::{DirectionalLight, DirectionalLightShadowMap, NotShadowCaster};
 
 /// Controls how cascaded shadow mapping works.
 /// Prefer using [`CascadeShadowConfigBuilder`] to construct an instance.
@@ -192,6 +194,108 @@ pub struct Cascade {
     pub texel_size: f32,
 }
 
+/// mythics-engine patch: a sun's shadow map that is kept.
+///
+/// Upstream lays the map over what the camera sees, so every step and every
+/// turn of the camera makes it another map, drawn anew each frame though
+/// nothing that casts has moved. With this on a light its one map lies over a
+/// field of the world instead, and is drawn again only when it would look
+/// otherwise: the light has turned by [`step`](Self::step), casters have come
+/// or gone, the viewer has walked [`walk`](Self::walk) (what is too small to
+/// cast, and how finely a caster is drawn, go by the distance from the
+/// viewer), or [`refresh`](Self::refresh) seconds have passed.
+///
+/// For lights whose casters stand still: one that moves keeps the shadow it
+/// had until the next drawing. Only a light with a single cascade keeps one.
+#[derive(Component, Clone, Debug, Reflect)]
+#[reflect(Component, Debug, Clone)]
+pub struct KeptShadowMap {
+    /// The middle of the field and half its size, in the world.
+    pub middle: Vec3,
+    pub half: Vec3,
+    /// How far the light turns before its map is drawn again, in radians.
+    pub step: f32,
+    /// Seconds between two drawings of a light that goes on turning.
+    pub least: f32,
+    pub walk: f32,
+    pub refresh: f32,
+    /// The way the light stood when the map was last drawn, from where, when,
+    /// and among how many casters.
+    held: Option<(Quat, Vec3, f32, usize)>,
+    /// When casters last came or went, for as long as the map is drawn after.
+    unsettled: Option<f32>,
+    /// Counts the drawings: another number is another map.
+    drawing: u32,
+}
+
+impl KeptShadowMap {
+    pub fn over(middle: Vec3, half: Vec3) -> Self {
+        Self {
+            middle,
+            half,
+            step: 0.4_f32.to_radians(),
+            least: 0.06,
+            walk: 12.0,
+            refresh: 10.0,
+            held: None,
+            unsettled: None,
+            drawing: 0,
+        }
+    }
+
+    pub fn drawing(&self) -> u32 {
+        self.drawing
+    }
+
+    /// Whether the map is to be drawn again, and what it is drawn of from here on.
+    fn is_due(&mut self, light: Quat, viewer: Vec3, now: f32, casters: usize) -> bool {
+        let due = match self.held {
+            None => true,
+            Some((held, from, at, known)) => {
+                let since = now - at;
+                let turned = held.angle_between(light);
+                if casters != known {
+                    self.unsettled = Some(now);
+                }
+                // What has just come may have no pipeline and no finer model yet: drawn
+                // four times a second until three seconds have gone by without another.
+                let settling = self.unsettled.is_some_and(|changed| now - changed < 3.0);
+                if !settling && self.unsettled.take().is_some() {
+                    true
+                } else {
+                    (settling && since >= 0.25)
+                        || (turned >= self.step && (since >= self.least || turned > 0.1))
+                        || from.distance_squared(viewer) > self.walk * self.walk
+                        || since >= self.refresh
+                }
+            }
+        };
+        if due {
+            self.held = Some((light, viewer, now, casters));
+            self.drawing = self.drawing.wrapping_add(1);
+        }
+        due
+    }
+
+    fn cascade(&self, light: Quat, texture_size: f32) -> Cascade {
+        let world_from_light = Mat4::from_quat(light);
+        let light_from_world = world_from_light.transpose();
+        let (mut min, mut max) = (Vec3A::splat(f32::MAX), Vec3A::splat(f32::MIN));
+        for corner in 0..8 {
+            let side = Vec3::new(
+                if corner & 1 == 0 { -1.0 } else { 1.0 },
+                if corner & 2 == 0 { -1.0 } else { 1.0 },
+                if corner & 4 == 0 { -1.0 } else { 1.0 },
+            );
+            let at = light_from_world.transform_point3a(Vec3A::from(self.middle + self.half * side));
+            min = min.min(at);
+            max = max.max(at);
+        }
+        let across = (max.x - min.x).max(max.y - min.y).ceil();
+        cascade_over(min, max, across, texture_size, world_from_light)
+    }
+}
+
 /// Sets up [`Cascades`] for all shadow mapped [`DirectionalLight`]s.
 pub fn build_directional_light_cascades(
     directional_light_shadow_map: Res<DirectionalLightShadowMap>,
@@ -201,7 +305,12 @@ pub fn build_directional_light_cascades(
         &DirectionalLight,
         &CascadeShadowConfig,
         &mut Cascades,
+        // mythics-engine patch: a sun's shadow map that is kept
+        Option<&mut KeptShadowMap>,
     )>,
+    casters: Query<(), (With<Mesh3d>, Without<NotShadowCaster>)>,
+    time: Option<Res<Time<Real>>>,
+    mut size_before: Local<usize>,
 ) {
     let views = views
         .iter()
@@ -214,8 +323,32 @@ pub fn build_directional_light_cascades(
         })
         .collect::<Vec<_>>();
 
-    for (transform, directional_light, cascades_config, mut cascades) in &mut lights {
+    let size_changed = core::mem::replace(&mut *size_before, directional_light_shadow_map.size) != directional_light_shadow_map.size;
+    for (transform, directional_light, cascades_config, mut cascades, kept) in &mut lights {
         if !directional_light.shadow_maps_enabled {
+            continue;
+        }
+        // mythics-engine patch: a sun's shadow map that is kept. Where it need not be
+        // drawn again nothing of the light is touched, and nothing is extracted anew.
+        if let Some(mut kept) = kept.filter(|_| cascades_config.bounds.len() == 1)
+            && let Some((_, _, world_from_view)) = views.first()
+        {
+            let now = time.as_ref().map_or(0.0, |time| time.elapsed_secs());
+            let light = transform.rotation();
+            let same_views = cascades.cascades.len() == views.len()
+                && views.iter().all(|(view, ..)| cascades.cascades.contains_key(view));
+            // Its own change does not concern anyone.
+            let kept = kept.bypass_change_detection();
+            if size_changed || !same_views {
+                kept.held = None;
+            }
+            if kept.is_due(light, world_from_view.w_axis.truncate(), now, casters.iter().len()) {
+                let cascade = kept.cascade(light, directional_light_shadow_map.size as f32);
+                cascades.cascades.clear();
+                for (view, ..) in &views {
+                    cascades.cascades.insert(*view, vec![cascade.clone()]);
+                }
+            }
             continue;
         }
         cascades.cascades.clear();
@@ -285,7 +418,18 @@ fn calculate_cascade(
     let body_diagonal = (frustum_corners[0] - frustum_corners[6]).length_squared();
     let far_plane_diagonal = (frustum_corners[4] - frustum_corners[6]).length_squared();
     let cascade_diameter = body_diagonal.max(far_plane_diagonal).sqrt().ceil();
+    cascade_over(min, max, cascade_diameter, cascade_texture_size, world_from_light)
+}
 
+/// mythics-engine patch: taken out of [`calculate_cascade`], for a map that is laid
+/// over a field of the world and not over what a camera sees.
+fn cascade_over(
+    min: Vec3A,
+    max: Vec3A,
+    cascade_diameter: f32,
+    cascade_texture_size: f32,
+    world_from_light: Mat4,
+) -> Cascade {
     // NOTE: If we ensure that cascade_texture_size is a power of 2, then as we made cascade_diameter an
     //       integer, cascade_texel_size is then an integer multiple of a power of 2 and can be
     //       exactly represented in a floating point value.
@@ -332,5 +476,53 @@ fn calculate_cascade(
         clip_from_cascade,
         clip_from_world,
         texel_size: cascade_texel_size,
+    }
+}
+
+// mythics-engine patch: a sun's shadow map that is kept
+#[cfg(test)]
+mod kept_tests {
+    use super::*;
+
+    fn turned(degrees: f32) -> Quat {
+        Quat::from_rotation_x(-1.0) * Quat::from_rotation_y(degrees.to_radians())
+    }
+
+    #[test]
+    fn a_map_is_drawn_again_only_where_it_would_look_otherwise() {
+        let mut kept = KeptShadowMap::over(Vec3::ZERO, Vec3::new(45.0, 10.0, 70.0));
+        let mut drawings = |kept: &mut KeptShadowMap, from: f32, to: f32, light: &dyn Fn(f32) -> f32, viewer: Vec3, casters| {
+            let frames = ((to - from) * 60.0) as u32;
+            (0..frames).filter(|frame| {
+                let now = from + *frame as f32 / 60.0;
+                kept.is_due(turned(light(now)), viewer, now, casters)
+            }).count()
+        };
+        // Nothing changes: once at first, and once more after the refresh.
+        assert_eq!(drawings(&mut kept, 0.0, 9.0, &|_| 0.0, Vec3::ZERO, 100), 1);
+        // A caster comes: a few times while it settles, then not again.
+        assert!((8..=14).contains(&drawings(&mut kept, 9.0, 13.0, &|_| 0.0, Vec3::ZERO, 101)));
+        assert_eq!(drawings(&mut kept, 13.0, 20.0, &|_| 0.0, Vec3::ZERO, 101), 0);
+        // A quarter of a circle in ten seconds: no more than some sixteen a second.
+        let fast = drawings(&mut kept, 20.0, 30.0, &|now| (now - 20.0) * 9.0, Vec3::ZERO, 101);
+        assert!((100..=170).contains(&fast), "{fast}");
+        // The light is somewhere else at once: at once.
+        assert!(kept.is_due(turned(180.0), Vec3::ZERO, 30.0, 101));
+        assert!(!kept.is_due(turned(180.0), Vec3::ZERO, 30.02, 101));
+        assert!(kept.is_due(turned(180.0), Vec3::X * 20.0, 30.04, 101));
+    }
+
+    #[test]
+    fn a_kept_map_holds_the_whole_field_whatever_the_light() {
+        let kept = KeptShadowMap::over(Vec3::new(3.0, 5.0, -2.0), Vec3::new(45.0, 10.0, 70.0));
+        for degrees in [0.0, 30.0, 77.0, 145.0, 290.0] {
+            let cascade = kept.cascade(turned(degrees), 2048.0);
+            for corner in 0..8 {
+                let side = Vec3::new(((corner & 1) * 2 - 1) as f32, ((corner >> 1 & 1) * 2 - 1) as f32, ((corner >> 2) * 2 - 1) as f32);
+                let at = cascade.clip_from_world.project_point3(kept.middle + kept.half * side);
+                assert!(at.x.abs() < 1.01 && at.y.abs() < 1.01 && (-0.01..=1.01).contains(&at.z), "{degrees}: {at}");
+            }
+            assert!(cascade.texel_size < 0.1);
+        }
     }
 }

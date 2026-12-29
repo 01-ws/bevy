@@ -1154,7 +1154,8 @@ pub fn early_gpu_preprocess(
             Has<NoIndirectDrawing>,
             Has<OcclusionCulling>,
         ),
-        Without<SkipGpuPreprocess>,
+        // mythics-engine patch: a sun's shadow map that is kept is not culled for.
+        (Without<SkipGpuPreprocess>, Without<super::light::ShadowMapIsKept>),
     >,
     light_query: Query<&LightEntity>,
     batched_instance_buffers: Res<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>,
