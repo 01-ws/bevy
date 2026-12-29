@@ -484,7 +484,7 @@ pub fn extract_cameras(
             &VisibleEntities,
             &Frustum,
             (
-                Has<Hdr>,
+                (Has<Hdr>, Option<&CameraMainTextureUsages>, Option<&Msaa>),
                 Option<&CompositingSpace>,
                 Option<&ColorGrading>,
                 Option<&Exposure>,
@@ -531,7 +531,7 @@ pub fn extract_cameras(
         visible_entities,
         frustum,
         (
-            hdr,
+            (hdr, main_texture_usages, msaa),
             compositing_space,
             color_grading,
             exposure,
@@ -617,9 +617,16 @@ pub fn extract_cameras(
                 })
                 .unwrap_or(TextureFormat::Rgba8UnormSrgb);
             let target_format = if hdr {
-                // bevy-render-targets patch: scene colour in 32 bits, where
-                // asked for and where the device can draw into it.
-                hdr_scene_colour()
+                // bevy-render-targets patch: scene colour in 32 bits, where the
+                // camera has no need of 64 and the device can draw into it.
+                hdr_scene_colour(
+                    camera,
+                    msaa.is_some_and(|msaa| msaa.samples() > 1),
+                    temporal_jitter.is_some(),
+                    main_texture_usages.is_some_and(|usages| {
+                        usages.0.contains(wgpu::TextureUsages::STORAGE_BINDING)
+                    }),
+                )
             } else if compositing_space.is_some_and(|s| *s == CompositingSpace::Srgb) {
                 TextureFormat::Rgba8Unorm
             } else {
@@ -1235,19 +1242,41 @@ mod tests {
 /// through the card's memory, and four times that under MSAA 4x. For it the
 /// picture has no alpha (a view composited over another by its alpha needs
 /// the 64) and its channels step by a 64th and a 32nd where 64 bits step by
-/// a 1024th. `false` is upstream's format. Read each frame: a view changes
-/// format the frame after this changes.
+/// a 1024th. So a camera keeps the 64 that is blended over another's picture,
+/// whose picture is written by a shader (an upscaler, Solari: the 32 are no
+/// storage format), or that is averaged over frames (its jitter says so), where
+/// the coarse steps would add up. None of these is multisampled, so a camera that
+/// is has the 32, whatever an upscaler left on it. Every other has them too: 4% of the frame on
+/// the Iris Xe and 6% on the A18 Pro, at 1920x1080 with MSAA 4x. `false` is
+/// upstream's format for all. Read each frame: a view changes format the frame
+/// after this changes.
 pub static HDR_SCENE_COLOUR_IN_32_BITS: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+    core::sync::atomic::AtomicBool::new(true);
 
 /// Whether the device can draw into, blend into and resolve `Rg11b10Ufloat`
 /// (`Features::RG11B10UFLOAT_RENDERABLE`); set when a device is made.
 pub(crate) static RG11B10_IS_RENDERABLE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-fn hdr_scene_colour() -> TextureFormat {
+fn hdr_scene_colour(
+    camera: &Camera,
+    multisampled: bool,
+    jittered: bool,
+    written_by_a_shader: bool,
+) -> TextureFormat {
     use core::sync::atomic::Ordering::Relaxed;
-    if HDR_SCENE_COLOUR_IN_32_BITS.load(Relaxed) && RG11B10_IS_RENDERABLE.load(Relaxed) {
+    let has_an_alpha = matches!(
+        camera.output_mode,
+        CameraOutputMode::Write {
+            blend_state: Some(_),
+            ..
+        }
+    );
+    if HDR_SCENE_COLOUR_IN_32_BITS.load(Relaxed)
+        && RG11B10_IS_RENDERABLE.load(Relaxed)
+        && !has_an_alpha
+        && (multisampled || !jittered && !written_by_a_shader)
+    {
         TextureFormat::Rg11b10Ufloat
     } else {
         TextureFormat::Rgba16Float
