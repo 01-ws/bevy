@@ -1243,6 +1243,11 @@ pub(crate) fn specialize_prepass_material_meshes(
                     .entity_has_crossfading_visibility_ranges(*visible_entity)
                 {
                     mesh_key |= MeshPipelineKey::VISIBILITY_RANGE_DITHER;
+                    // mythics-engine patch: a solid thing has no fragment stage here, and then
+                    // the depth of both levels is written whole: the main pass, which draws
+                    // what is as near as that, leaves holes where the nearer of the two is
+                    // faded out. As one that may discard, it is faded here as it is there.
+                    mesh_key |= MeshPipelineKey::MAY_DISCARD;
                 }
 
                 if material.properties.prepass_reads_material() {

@@ -47,11 +47,6 @@ fn fragment(
 
     var in = vertex_output;
 
-    // If we're in the crossfade section of a visibility range, conditionally
-    // discard the fragment according to the visibility pattern.
-@if(VISIBILITY_RANGE_DITHER)
-    visibility_range_dither(in.position, in.visibility_range_dither);
-
 @if(FORWARD_DECAL)
     let forward_decal_info = get_forward_decal_info(in);
 @if(FORWARD_DECAL)
@@ -71,6 +66,14 @@ fn fragment(
 
     // clustered decals
     apply_decals(&pbr_input);
+
+    // If we're in the crossfade section of a visibility range, conditionally
+    // discard the fragment according to the visibility pattern.
+    // mythics-engine patch: here, where the textures are read, and not before. The mip
+    // level a pixel reads comes from its neighbours, and one that is gone has none to give:
+    // every pixel of a half faded thing has such a neighbour, and read what it would.
+@if(VISIBILITY_RANGE_DITHER)
+    visibility_range_dither(in.position, in.visibility_range_dither);
 
     // write the gbuffer, lighting pass id, and optionally normal and motion_vector textures
 @if(PREPASS_PIPELINE)

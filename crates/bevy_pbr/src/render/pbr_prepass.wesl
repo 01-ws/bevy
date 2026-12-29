@@ -153,4 +153,7 @@ fn fragment(
 @fragment
 fn fragment(in: prepass_io::VertexOutput) {
     pbr_prepass_functions::prepass_sample_color_and_alpha_discard(in);
+    // mythics-engine patch: the depth alone is faded as well.
+@if(VISIBILITY_RANGE_DITHER)
+    pbr_functions::visibility_range_dither(in.position, in.visibility_range_dither);
 }
