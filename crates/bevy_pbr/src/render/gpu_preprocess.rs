@@ -60,7 +60,7 @@ use bevy_render::{
         SparseBufferUpdateJobs, SparseBufferUpdatePipelines, SpecializedComputePipeline,
         SpecializedComputePipelines, TextureSampleType, TextureViewId, UninitBufferVec,
     },
-    renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
+    renderer::{RenderAdapterInfo, RenderContext, RenderDevice, RenderQueue, ViewQuery},
     settings::WgpuFeatures,
     view::{
         ExtractedView, NoIndirectDrawing, RenderVisibilityRanges, RetainedViewEntity, ViewUniform,
@@ -2245,6 +2245,7 @@ fn uniform_allocation_bind_group_layout_entries() -> BindGroupLayoutEntries<4> {
 pub fn prepare_preprocess_pipelines(
     pipeline_cache: Res<PipelineCache>,
     render_device: Res<RenderDevice>,
+    render_adapter_info: Res<RenderAdapterInfo>,
     mut specialized_preprocess_pipelines: ResMut<SpecializedComputePipelines<PreprocessPipeline>>,
     mut specialized_reset_indirect_batch_sets_pipelines: ResMut<
         SpecializedComputePipelines<ResetIndirectBatchSetsPipeline>,
@@ -2303,10 +2304,16 @@ pub fn prepare_preprocess_pipelines(
 
     // If the GPU and driver support `multi_draw_indirect_count`, tell the
     // shader that.
+    //
+    // And only where the phases draw so (`render_batchable_meshes`), which is not on
+    // DX12. Told so there, the shader packed the draws that have instances to the front of
+    // their batch set and left what was behind them as it was, and all of it was drawn: other
+    // meshes' vertices, wherever a batch set held a mesh that no instance of was in view.
     if render_device
         .wgpu_device()
         .features()
         .contains(WgpuFeatures::MULTI_DRAW_INDIRECT_COUNT)
+        && render_adapter_info.backend.to_str() != "dx12"
     {
         build_indirect_parameters_pipeline_key
             .insert(BuildIndirectParametersPipelineKey::MULTI_DRAW_INDIRECT_COUNT_SUPPORTED);
