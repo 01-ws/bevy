@@ -1482,6 +1482,15 @@ fn load_material(
         #[cfg(feature = "pbr_transmission_textures")]
         thickness_texture,
         ior,
+        // bevy-render-targets patch: light through a thin sheet (a leaf, a sail), which the glTF
+        // extension `KHR_materials_diffuse_transmission` says and Bevy's loader passes over.
+        diffuse_transmission: material
+            .extensions()
+            .and_then(|extensions| extensions.get("KHR_materials_diffuse_transmission"))
+            .and_then(|extension| extension.get("diffuseTransmissionFactor"))
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or_default()
+            .clamp(0.0, 1.0) as f32,
         attenuation_distance,
         attenuation_color: Color::linear_rgb(
             attenuation_color[0],

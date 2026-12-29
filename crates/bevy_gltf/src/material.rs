@@ -95,6 +95,10 @@ pub struct GltfMaterial {
     /// The [index of refraction](https://en.wikipedia.org/wiki/Refractive_index) of the material.
     pub ior: f32,
 
+    /// bevy-render-targets patch: how much of the light on its back comes through a thin sheet
+    /// (`KHR_materials_diffuse_transmission`).
+    pub diffuse_transmission: f32,
+
     /// How far, on average, light travels through the volume beneath the material's
     /// surface before being absorbed.
     pub attenuation_distance: f32,
@@ -222,6 +226,7 @@ impl Default for GltfMaterial {
             thickness_texture: None,
             ior: 1.5,
             attenuation_color: Color::WHITE,
+            diffuse_transmission: 0.0,
             attenuation_distance: f32::INFINITY,
             occlusion_channel: UvChannel::Uv0,
             occlusion_texture: None,
