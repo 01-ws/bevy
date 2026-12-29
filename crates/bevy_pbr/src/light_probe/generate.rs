@@ -1127,6 +1127,17 @@ pub fn filtering_system(
         return;
     };
 
+    // mythics-engine patch: the sky's light is kept. What is filtered is the
+    // cubemap's levels, which three other pipelines make. Before those are
+    // compiled there is nothing in them: a pass over that made a map of
+    // whatever the memory held, white as a rule, counted as whole and stayed.
+    if [pipelines.downsample_first, pipelines.downsample_second, pipelines.copy]
+        .into_iter()
+        .any(|made_by| pipeline_cache.get_compute_pipeline(made_by).is_none())
+    {
+        return;
+    }
+
     if query.iter().all(|(probe, ..)| skies.stands(probe)) {
         return;
     }
