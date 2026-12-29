@@ -31,6 +31,9 @@ pub const DEPTH_PREPASS_TEXTURE_SUPPORTED: bool = false;
 pub const DEPTH_PREPASS_TEXTURE_SUPPORTED: bool = true;
 
 use core::ops::Range;
+use core::sync::atomic::Ordering;
+
+use crate::oit::OrderIndependentTransparencySettings;
 
 use bevy_camera::{Camera, Camera3d, Camera3dDepthLoadOp};
 use bevy_diagnostic::FrameCount;
@@ -87,7 +90,8 @@ use crate::{
     },
     prepass::{
         AlphaMask3dPrepass, DeferredPrepass, DeferredPrepassDoubleBuffer, DepthPrepass,
-        DepthPrepassDoubleBuffer, MotionVectorPrepass, NormalPrepass, Opaque3dPrepass,
+        DepthPrepassDoubleBuffer, DepthPrepassShared, DEPTH_IS_WRITTEN_AFTER_THE_PREPASS,
+        DEPTH_PREPASS_CAN_BE_SHARED, MotionVectorPrepass, NormalPrepass, Opaque3dPrepass,
         OpaqueNoLightmap3dBatchSetKey, OpaqueNoLightmap3dBinKey, ViewPrepassTextures,
         MOTION_VECTOR_PREPASS_FORMAT, NORMAL_PREPASS_FORMAT,
     },
@@ -138,7 +142,9 @@ impl Plugin for Core3dPlugin {
                         .in_set(RenderSystems::PrepareViews)
                         .ambiguous_with(RenderSystems::PrepareViews),
                     prepare_core_3d_depth_textures.in_set(RenderSystems::PrepareResources),
-                    prepare_prepass_textures.in_set(RenderSystems::PrepareResources),
+                    prepare_prepass_textures
+                        .in_set(RenderSystems::PrepareResources)
+                        .after(prepare_core_3d_depth_textures),
                 ),
             )
             .add_schedule(Core3d::base_schedule())
@@ -561,6 +567,11 @@ pub fn extract_camera_prepass_phase(
                 Has<DeferredPrepass>,
                 Has<DepthPrepassDoubleBuffer>,
                 Has<DeferredPrepassDoubleBuffer>,
+                (
+                    Has<DepthPrepassShared>,
+                    Has<OrderIndependentTransparencySettings>,
+                    Has<OcclusionCulling>,
+                ),
             ),
             With<Camera3d>,
         >,
@@ -581,6 +592,7 @@ pub fn extract_camera_prepass_phase(
         deferred_prepass,
         depth_prepass_double_buffer,
         deferred_prepass_double_buffer,
+        (depth_prepass_shared, order_independent, occlusion_culling),
     ) in cameras_3d.iter()
     {
         if !camera.is_active {
@@ -655,6 +667,21 @@ pub fn extract_camera_prepass_phase(
             camera_commands.remove::<DepthPrepassDoubleBuffer>();
         }
 
+        // bevy-render-targets patch: said here once a frame, for all that reads it.
+        if depth_prepass_shared
+            && depth_prepass
+            && !deferred_prepass
+            && !depth_prepass_double_buffer
+            && !order_independent
+            && !occlusion_culling
+            && DEPTH_PREPASS_CAN_BE_SHARED.load(Ordering::Relaxed)
+            && !DEPTH_IS_WRITTEN_AFTER_THE_PREPASS.load(Ordering::Relaxed)
+        {
+            camera_commands.insert(DepthPrepassShared);
+        } else {
+            camera_commands.remove::<DepthPrepassShared>();
+        }
+
         if deferred_prepass_double_buffer {
             camera_commands.insert(DeferredPrepassDoubleBuffer);
         } else {
@@ -678,15 +705,19 @@ pub fn prepare_core_3d_depth_textures(
         Option<&DepthPrepass>,
         &Camera3d,
         &Msaa,
+        Has<DepthPrepassShared>,
     )>,
 ) {
     let mut render_target_usage = <HashMap<_, _>>::default();
-    for (_, camera, depth_prepass, camera_3d, _msaa) in &views_3d {
+    for (_, camera, depth_prepass, camera_3d, _msaa, shared) in &views_3d {
         // Default usage required to write to the depth texture
         let mut usage: TextureUsages = camera_3d.depth_texture_usages.into();
         if depth_prepass.is_some() {
             // Required to read the output of the prepass
             usage |= TextureUsages::COPY_SRC;
+        }
+        if shared {
+            usage |= TextureUsages::TEXTURE_BINDING;
         }
         render_target_usage
             .entry(camera.target.clone())
@@ -695,7 +726,7 @@ pub fn prepare_core_3d_depth_textures(
     }
 
     let mut textures = <HashMap<_, _>>::default();
-    for (entity, camera, _, camera_3d, msaa) in &views_3d {
+    for (entity, camera, _, camera_3d, msaa, shared) in &views_3d {
         let Some(physical_target_size) = camera.physical_target_size else {
             continue;
         };
@@ -723,14 +754,16 @@ pub fn prepare_core_3d_depth_textures(
             })
             .clone();
 
-        commands.entity(entity).insert(ViewDepthStencilTexture::new(
+        let mut depth = ViewDepthStencilTexture::new(
             cached_texture,
             match camera_3d.depth_load_op {
                 Camera3dDepthLoadOp::Clear(v) => Some(v),
                 Camera3dDepthLoadOp::Load => None,
             },
             None,
-        ));
+        );
+        depth.read_after_the_prepass = shared;
+        commands.entity(entity).insert(depth);
     }
 }
 
@@ -790,6 +823,7 @@ pub fn prepare_prepass_textures(
         Has<DeferredPrepass>,
         Has<DepthPrepassDoubleBuffer>,
         Has<DeferredPrepassDoubleBuffer>,
+        Option<&ViewDepthStencilTexture>,
     )>,
 ) {
     let motion_vector_storage_binding = render_adapter
@@ -815,6 +849,7 @@ pub fn prepare_prepass_textures(
         deferred_prepass,
         depth_prepass_double_buffer,
         deferred_prepass_double_buffer,
+        view_depth,
     ) in &views_3d
     {
         if !opaque_3d_prepass_phases.contains_key(&view.retained_view_entity)
@@ -832,7 +867,9 @@ pub fn prepare_prepass_textures(
 
         let size = physical_target_size.to_extents();
 
-        let cached_depth_texture1 = depth_prepass.then(|| {
+        // bevy-render-targets patch: the depth the view is drawn with, where it is shared.
+        let shared_depth = view_depth.filter(|depth| depth.read_after_the_prepass);
+        let cached_depth_texture1 = (depth_prepass && shared_depth.is_none()).then(|| {
             depth_textures1
                 .entry(camera.target.clone())
                 .or_insert_with(|| {
@@ -990,11 +1027,14 @@ pub fn prepare_prepass_textures(
         });
 
         commands.entity(entity).insert(ViewPrepassTextures {
-            depth: package_double_buffered_depth_texture(
-                cached_depth_texture1,
-                cached_depth_texture2,
-                frame_count.0,
-            ),
+            depth: match shared_depth {
+                Some(depth) => Some(depth.attachment.clone()),
+                None => package_double_buffered_depth_texture(
+                    cached_depth_texture1,
+                    cached_depth_texture2,
+                    frame_count.0,
+                ),
+            },
             normal: cached_normals_texture
                 .map(|t| ColorAttachment::new(t, None, None, Some(LinearRgba::BLACK.into()))),
             // Red and Green channels are X and Y components of the motion vectors

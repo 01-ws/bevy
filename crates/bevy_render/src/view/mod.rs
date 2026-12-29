@@ -1173,6 +1173,9 @@ impl PostProcessBindGroupCache {
 #[derive(Component)]
 pub struct ViewDepthStencilTexture {
     pub attachment: DepthStencilAttachment,
+    /// bevy-render-targets patch: the prepass's depth is this texture and no copy of it, so
+    /// the passes after the prepass read it and write none.
+    pub read_after_the_prepass: bool,
 }
 
 impl ViewDepthStencilTexture {
@@ -1183,7 +1186,22 @@ impl ViewDepthStencilTexture {
     ) -> Self {
         let attachment =
             DepthStencilAttachment::new(texture, None, depth_clear_value, stencil_clear_value);
-        Self { attachment }
+        Self {
+            attachment,
+            read_after_the_prepass: false,
+        }
+    }
+
+    /// bevy-render-targets patch: the attachment of a pass that comes after the prepass.
+    pub fn get_attachment_after_the_prepass(
+        &self,
+        store: StoreOp,
+    ) -> RenderPassDepthStencilAttachment<'_> {
+        let mut attachment = self.attachment.get_attachment(store);
+        if self.read_after_the_prepass {
+            attachment.depth_ops = None;
+        }
+        attachment
     }
 
     pub fn texture(&self) -> &Texture {

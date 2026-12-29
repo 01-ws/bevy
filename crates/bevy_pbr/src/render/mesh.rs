@@ -97,7 +97,9 @@ use crate::{
     *,
 };
 use bevy_core_pipeline::oit::OrderIndependentTransparencySettings;
-use bevy_core_pipeline::prepass::{DeferredPrepass, DepthPrepass, NormalPrepass};
+use bevy_core_pipeline::prepass::{
+    DeferredPrepass, DepthPrepass, DepthPrepassShared, NormalPrepass,
+};
 use bevy_core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy_render::camera::{DirtySpecializations, ExtractedCamera, TemporalJitter};
 use bevy_render::prelude::Msaa;
@@ -373,6 +375,7 @@ pub fn check_views_need_specialization(
             Has<DepthPrepass>,
             Has<MotionVectorPrepass>,
             Has<DeferredPrepass>,
+            Has<DepthPrepassShared>,
         ),
         Option<&ScreenSpaceTransmission>,
         Has<TemporalJitter>,
@@ -400,7 +403,13 @@ pub fn check_views_need_specialization(
         (tonemapping, dither),
         shadow_filter_method,
         ssao,
-        (normal_prepass, depth_prepass, motion_vector_prepass, deferred_prepass),
+        (
+            normal_prepass,
+            depth_prepass,
+            motion_vector_prepass,
+            deferred_prepass,
+            depth_prepass_shared,
+        ),
         transmission,
         temporal_jitter,
         projection,
@@ -420,6 +429,10 @@ pub fn check_views_need_specialization(
 
         if depth_prepass {
             view_key |= MeshPipelineKey::DEPTH_PREPASS;
+        }
+
+        if depth_prepass_shared {
+            view_key |= MeshPipelineKey::DEPTH_PREPASS_SHARED;
         }
 
         if motion_vector_prepass {
@@ -3177,7 +3190,9 @@ bitflags::bitflags! {
         const INVERT_CULLING                    = 1 << 22;
         const PREPASS_READS_MATERIAL            = 1 << 23;
         const CONTACT_SHADOWS                   = 1 << 24;
-        const LAST_FLAG                         = Self::CONTACT_SHADOWS.bits();
+        // bevy-render-targets patch: the prepass's depth is the view's own; none is written.
+        const DEPTH_PREPASS_SHARED              = 1 << 25;
+        const LAST_FLAG                         = Self::DEPTH_PREPASS_SHARED.bits();
 
         const ALL_PREPASS_BITS                  = Self::DEPTH_PREPASS.bits()
                                                 | Self::NORMAL_PREPASS.bits()
@@ -3829,7 +3844,9 @@ impl SpecializedMeshPipeline for MeshPipeline {
             },
             depth_stencil: Some(DepthStencilState {
                 format: CORE_3D_DEPTH_FORMAT,
-                depth_write_enabled: Some(depth_write_enabled),
+                depth_write_enabled: Some(
+                    depth_write_enabled && !key.contains(MeshPipelineKey::DEPTH_PREPASS_SHARED),
+                ),
                 depth_compare: Some(CompareFunction::GreaterEqual),
                 stencil: StencilState {
                     front: StencilFaceState::IGNORE,

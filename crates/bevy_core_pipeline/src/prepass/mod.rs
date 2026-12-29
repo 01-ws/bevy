@@ -90,6 +90,36 @@ pub struct DeferredPrepass;
 #[require(DepthPrepass)]
 pub struct DepthPrepassDoubleBuffer;
 
+/// bevy-render-targets patch: the camera's [`DepthPrepass`] is the depth its picture is drawn
+/// with, not a copy of it.
+///
+/// Upstream copies the whole depth texture after every prepass, since the passes that follow
+/// write depth again while their shaders read the prepass's. What is in the prepass writes the
+/// same depth a second time. With this component those passes read depth and write none, and
+/// there is one texture. What is drawn in them outside the prepass (water, blended things) then
+/// leaves no depth behind.
+///
+/// For a camera whose passes hold nothing that has to write depth: a pipeline of another
+/// crate that does (Bevy's gizmos) is refused by wgpu in a pass that reads it. Materials and
+/// Hanabi's effects that have to are found, and every camera copies again
+/// ([`DEPTH_IS_WRITTEN_AFTER_THE_PREPASS`]). It does nothing without a [`DepthPrepass`], and
+/// nothing beside a deferred prepass, a prepass kept for the next frame, order-independent
+/// transparency or occlusion culling.
+#[derive(Component, Default, Reflect, Clone, Copy)]
+#[reflect(Component, Default, Clone)]
+pub struct DepthPrepassShared;
+
+/// bevy-render-targets patch: whether [`DepthPrepassShared`] is heeded. Off, every prepass's
+/// depth is copied, as upstream.
+pub static DEPTH_PREPASS_CAN_BE_SHARED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
+/// bevy-render-targets patch: something was made that writes depth after the prepass and is not
+/// in it: an opaque material without a prepass, alpha to coverage, a masked or opaque effect.
+/// Set once and left: from the next frame on no camera shares its depth.
+pub static DEPTH_IS_WRITTEN_AFTER_THE_PREPASS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// Allows querying the previous frame's [`DeferredPrepass`].
 #[derive(Component, Default, Reflect, Clone)]
 #[reflect(Component, Default, Clone)]

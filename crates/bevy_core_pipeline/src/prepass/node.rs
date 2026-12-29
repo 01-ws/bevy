@@ -242,7 +242,9 @@ fn run_prepass_system(
     pass_span.end(&mut render_pass);
     drop(render_pass);
 
+    // bevy-render-targets patch: nothing is copied where the two are one texture.
     if deferred_prepass.is_none()
+        && !view_depth_texture.read_after_the_prepass
         && let Some(prepass_depth_texture) = &view_prepass_textures.depth
     {
         // TODO: Copy depth texture fails for WebGL2, https://github.com/bevyengine/bevy/issues/9710

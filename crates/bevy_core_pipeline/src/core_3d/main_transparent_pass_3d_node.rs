@@ -79,7 +79,7 @@ pub fn main_transparent_pass_3d(
             // so that wgpu does not clear the depth buffer.
             // As the opaque and alpha mask passes run first, opaque meshes can occlude
             // transparent ones.
-            depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
+            depth_stencil_attachment: Some(depth.get_attachment_after_the_prepass(StoreOp::Store)),
             timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,

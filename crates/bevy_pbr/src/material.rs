@@ -1768,6 +1768,16 @@ where
             AlphaMode::Mask(_) => RenderPhaseType::AlphaMask,
         };
 
+        // bevy-render-targets patch: what writes a depth that the prepass has not.
+        if !reads_view_transmission_texture
+            && (alpha_mode == AlphaMode::AlphaToCoverage
+                || !prepass_enabled
+                    && matches!(alpha_mode, AlphaMode::Opaque | AlphaMode::Mask(_)))
+        {
+            bevy_core_pipeline::prepass::DEPTH_IS_WRITTEN_AFTER_THE_PREPASS
+                .store(true, core::sync::atomic::Ordering::Relaxed);
+        }
+
         let shaders = material_shaders.shaders.clone();
 
         let bindless = material_uses_bindless_resources::<M>(render_device);

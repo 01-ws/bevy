@@ -66,7 +66,7 @@ pub fn main_transmissive_pass_3d(
     // bevy-render-targets patch: the multisampled picture is resolved once.
     // The colour attachment is taken for each pass begun, since each leaves
     // the picture unresolved again; the depth attachment once, as upstream.
-    let depth_stencil_attachment = Some(depth.get_attachment(StoreOp::Store));
+    let depth_stencil_attachment = Some(depth.get_attachment_after_the_prepass(StoreOp::Store));
 
     if !transmissive_phase.items.is_empty() {
         let steps = transmission_settings.steps;

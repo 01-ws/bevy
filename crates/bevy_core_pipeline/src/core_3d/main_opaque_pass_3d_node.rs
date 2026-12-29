@@ -63,7 +63,7 @@ pub fn main_opaque_pass_3d(
 
     // bevy-render-targets patch: the multisampled picture is resolved once.
     let color_attachments = [Some(target.get_color_attachment_resolved_later())];
-    let depth_stencil_attachment = Some(depth.get_attachment(StoreOp::Store));
+    let depth_stencil_attachment = Some(depth.get_attachment_after_the_prepass(StoreOp::Store));
 
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some("main_opaque_pass_3d"),
