@@ -11,7 +11,7 @@ use bevy_render::{
     },
     renderer::{RenderContext, ViewQuery},
     texture::{FallbackImage, GpuImage},
-    view::{ViewTarget, ViewUniformOffset, ViewUniforms},
+    view::{FinishedInOnePass, ViewTarget, ViewUniformOffset, ViewUniforms},
 };
 
 use super::{get_lut_bindings, Tonemapping};
@@ -26,6 +26,8 @@ use super::{get_lut_bindings, Tonemapping};
 pub struct TonemappingBindGroupCache {
     cached: Vec<(BufferId, TextureViewId, TextureViewId, BindGroup)>,
     last_tonemapping: Option<Tonemapping>,
+    /// mythics-engine patch: the picture is finished in one pass, with these settings.
+    vignette: Option<BufferId>,
 }
 
 pub fn tonemapping(
@@ -35,6 +37,7 @@ pub fn tonemapping(
         &ViewTarget,
         &ViewTonemappingPipeline,
         &Tonemapping,
+        Option<&FinishedInOnePass>,
     )>,
     pipeline_cache: Res<PipelineCache>,
     tonemapping_pipeline: Res<TonemappingPipeline>,
@@ -45,7 +48,7 @@ pub fn tonemapping(
     mut cache: Local<TonemappingBindGroupCache>,
     mut ctx: RenderContext,
 ) {
-    let (camera, view_uniform_offset, target, view_tonemapping_pipeline, tonemapping) =
+    let (camera, view_uniform_offset, target, view_tonemapping_pipeline, tonemapping, finished) =
         view.into_inner();
 
     if !tonemapping.is_enabled() {
@@ -63,9 +66,34 @@ pub fn tonemapping(
     let view_uniforms_buffer = &view_uniforms.uniforms;
     let view_uniforms_id = view_uniforms_buffer.buffer().unwrap().id();
 
-    let post_process = target.post_process_write();
-    let source = post_process.source;
-    let destination = post_process.destination;
+    // mythics-engine patch: the picture is finished in one pass. It is written to the window
+    // then, and the main texture stays the one it was.
+    let vignette = finished.and_then(|finished| finished.vignette.as_ref());
+    let on_the_window = finished.and_then(|_| target.finish_on_the_window());
+    let (source, attachment) = match on_the_window {
+        Some(attachment) => (target.main_texture_view(), attachment),
+        None => {
+            let post_process = target.post_process_write();
+            (
+                post_process.source,
+                RenderPassColorAttachment {
+                    view: post_process.destination,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Clear(Default::default()), // TODO shouldn't need to be cleared
+                        store: StoreOp::Store,
+                    },
+                },
+            )
+        }
+    };
+    // Which layout the kept bind groups are of, and over whose settings.
+    let vignette_id = vignette.map(|buffer| buffer.id());
+    if cache.vignette != vignette_id {
+        cache.vignette = vignette_id;
+        cache.cached.clear();
+    }
 
     let tonemapping_changed = cache.last_tonemapping != Some(*tonemapping);
     if tonemapping_changed {
@@ -87,17 +115,31 @@ pub fn tonemapping(
             let lut_bindings =
                 get_lut_bindings(&gpu_images, &tonemapping_luts, tonemapping, &fallback_image);
 
-            let bind_group = ctx.render_device().create_bind_group(
-                None,
-                &pipeline_cache.get_bind_group_layout(&tonemapping_pipeline.texture_bind_group),
-                &BindGroupEntries::sequential((
-                    view_uniforms_buffer,
-                    source,
-                    &tonemapping_pipeline.sampler,
-                    lut_bindings.0,
-                    lut_bindings.1,
-                )),
-            );
+            let bind_group = match vignette {
+                Some(vignette) => ctx.render_device().create_bind_group(
+                    None,
+                    &pipeline_cache.get_bind_group_layout(&tonemapping_pipeline.with_vignette),
+                    &BindGroupEntries::sequential((
+                        view_uniforms_buffer,
+                        source,
+                        &tonemapping_pipeline.sampler,
+                        lut_bindings.0,
+                        lut_bindings.1,
+                        vignette.as_entire_binding(),
+                    )),
+                ),
+                None => ctx.render_device().create_bind_group(
+                    None,
+                    &pipeline_cache.get_bind_group_layout(&tonemapping_pipeline.texture_bind_group),
+                    &BindGroupEntries::sequential((
+                        view_uniforms_buffer,
+                        source,
+                        &tonemapping_pipeline.sampler,
+                        lut_bindings.0,
+                        lut_bindings.1,
+                    )),
+                ),
+            };
 
             // Two for each view that is tonemapped; more than four are other
             // textures (a window resized), and the old ones are let go.
@@ -114,15 +156,7 @@ pub fn tonemapping(
 
     let pass_descriptor = RenderPassDescriptor {
         label: Some("tonemapping"),
-        color_attachments: &[Some(RenderPassColorAttachment {
-            view: destination,
-            depth_slice: None,
-            resolve_target: None,
-            ops: Operations {
-                load: LoadOp::Clear(Default::default()), // TODO shouldn't need to be cleared
-                store: StoreOp::Store,
-            },
-        })],
+        color_attachments: &[Some(attachment)],
         depth_stencil_attachment: None,
         timestamp_writes: None,
         occlusion_query_set: None,

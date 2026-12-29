@@ -97,6 +97,30 @@ const D3D_SAMPLE_POINT_COEFFS: array<f32, 8> = array(
     0.079001,
 );
 
+/// mythics-engine patch: the same way of smoothing with a tent three texels wide, which the
+/// card's own mixing of four texels makes four readings of.
+fn sample_shadow_map_castano_four(light_local: vec2<f32>, depth: f32, array_index: i32) -> f32 {
+    let shadow_map_size = vec2<f32>(textureDimensions(view_bindings::directional_shadow_textures));
+    let texel = 1.0 / shadow_map_size;
+
+    let uv = light_local * shadow_map_size;
+    let whole = floor(uv + 0.5);
+    let st = uv + 0.5 - whole;
+    let base_uv = (whole - 0.5) * texel;
+
+    let w0 = 3.0 - 2.0 * st;
+    let w1 = 1.0 + 2.0 * st;
+    let at0 = base_uv + ((2.0 - st) / w0 - 1.0) * texel;
+    let at1 = base_uv + (st / w1 + 1.0) * texel;
+
+    var sum = 0.0;
+    sum += w0.x * w0.y * sample_shadow_map_hardware(at0, depth, array_index);
+    sum += w1.x * w0.y * sample_shadow_map_hardware(vec2(at1.x, at0.y), depth, array_index);
+    sum += w0.x * w1.y * sample_shadow_map_hardware(vec2(at0.x, at1.y), depth, array_index);
+    sum += w1.x * w1.y * sample_shadow_map_hardware(at1, depth, array_index);
+    return sum * (1.0 / 16.0);
+}
+
 /// https://web.archive.org/web/20230210095515/http://the-witness.net/news/2013/09/shadow-mapping-summary-part-1
 fn sample_shadow_map_castano_thirteen(light_local: vec2<f32>, depth: f32, array_index: i32) -> f32 {
     let shadow_map_size = vec2<f32>(textureDimensions(view_bindings::directional_shadow_textures));
@@ -256,7 +280,11 @@ fn sample_shadow_map(
     frag_coord_xy: vec2<f32>,
     texel_size: f32,
 ) -> f32 {
-    @if(SHADOW_FILTER_METHOD_GAUSSIAN)
+    // mythics-engine patch: on a weak chip the edge is smoothed over nine texels with four
+    // readings, and not over twenty-five with nine.
+    @if(SHADOW_FILTER_METHOD_GAUSSIAN && PLAIN_LIGHT)
+    return sample_shadow_map_castano_four(light_local, depth, array_index);
+    @elif(SHADOW_FILTER_METHOD_GAUSSIAN)
     return sample_shadow_map_castano_thirteen(light_local, depth, array_index);
     @elif(SHADOW_FILTER_METHOD_TEMPORAL)
     return sample_shadow_map_jimenez_fourteen(

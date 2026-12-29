@@ -484,7 +484,13 @@ pub fn extract_cameras(
             &VisibleEntities,
             &Frustum,
             (
-                (Has<Hdr>, Option<&CameraMainTextureUsages>, Option<&Msaa>),
+                (
+                    Has<Hdr>,
+                    Option<&CameraMainTextureUsages>,
+                    Option<&Msaa>,
+                    // mythics-engine patch: a camera draws on the window itself.
+                    Has<crate::view::DrawsOnTheWindow>,
+                ),
                 Option<&CompositingSpace>,
                 Option<&ColorGrading>,
                 Option<&Exposure>,
@@ -525,7 +531,7 @@ pub fn extract_cameras(
     };
     let mut pictures_in_64: Vec<(Option<NormalizedRenderTarget>, u32)> = Vec::new();
     for (_, _, camera, render_target, _, _, _, _, settings) in query.iter() {
-        let ((hdr, usages, msaa), _, _, _, temporal_jitter, ..) = settings;
+        let ((hdr, usages, msaa, _), _, _, _, temporal_jitter, ..) = settings;
         if hdr && camera.is_active && needs_all_64(msaa, temporal_jitter, usages) {
             pictures_in_64.push((
                 render_target.normalize(primary_window),
@@ -556,7 +562,7 @@ pub fn extract_cameras(
         visible_entities,
         frustum,
         (
-            (hdr, main_texture_usages, msaa),
+            (hdr, main_texture_usages, msaa, draws_on_the_window),
             compositing_space,
             color_grading,
             exposure,
@@ -629,6 +635,12 @@ pub fn extract_cameras(
             // removed from it.
 
             let target = render_target.normalize(primary_window);
+            // mythics-engine patch: a camera draws on the window itself, in the window's own format.
+            let draws_on_the_window = draws_on_the_window
+                && !hdr
+                && msaa == Some(&Msaa::Off)
+                && camera.viewport.is_none()
+                && compositing_space.is_none_or(|space| *space != CompositingSpace::Srgb);
             let output_texture_format = target
                 .as_ref()
                 .and_then(|target| {
@@ -638,7 +650,13 @@ pub fn extract_cameras(
                             &images,
                             &manual_texture_views,
                         )
-                        .map(|format| normalize_bgra8(target, format))
+                        .map(|format| {
+                            if draws_on_the_window {
+                                format
+                            } else {
+                                normalize_bgra8(target, format)
+                            }
+                        })
                 })
                 .unwrap_or(TextureFormat::Rgba8UnormSrgb);
             let target_format = if hdr {
@@ -698,6 +716,12 @@ pub fn extract_cameras(
                 render_visible_entities_cpu_culling,
                 *frustum,
             ));
+
+            if draws_on_the_window {
+                commands.insert(crate::view::DrawsOnTheWindow);
+            } else {
+                commands.remove::<crate::view::DrawsOnTheWindow>();
+            }
 
             if let Some(temporal_jitter) = temporal_jitter {
                 commands.insert(temporal_jitter.clone());

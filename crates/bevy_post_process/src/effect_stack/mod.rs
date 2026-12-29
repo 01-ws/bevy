@@ -246,6 +246,8 @@ pub(crate) fn post_processing(
         &PostProcessingPipelineId,
         AnyOf<(&ChromaticAberration, &Vignette, &LensDistortion)>,
         &PostProcessingUniformBufferOffsets,
+        // mythics-engine patch: the picture is finished in one pass, the vignette with it.
+        bevy_ecs::query::Has<bevy_render::view::FinishedInOnePass>,
     )>,
     pipeline_cache: Res<PipelineCache>,
     post_processing_pipeline: Res<PostProcessingPipeline>,
@@ -254,8 +256,11 @@ pub(crate) fn post_processing(
     default_lut: Res<DefaultChromaticAberrationLut>,
     mut ctx: RenderContext,
 ) {
-    let (view_target, pipeline_id, post_effects, post_processing_uniform_buffer_offsets) =
+    let (view_target, pipeline_id, post_effects, post_processing_uniform_buffer_offsets, is_finished) =
         view.into_inner();
+    if is_finished {
+        return;
+    }
 
     let (maybe_chromatic_aberration, maybe_vignette, maybe_lens_distortion) = post_effects;
 

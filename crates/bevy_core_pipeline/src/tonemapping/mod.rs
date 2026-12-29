@@ -13,12 +13,12 @@ use bevy_render::{
     extract_resource::{ExtractResource, ExtractResourcePlugin},
     render_asset::RenderAssets,
     render_resource::{
-        binding_types::{sampler, texture_2d, texture_3d, uniform_buffer},
+        binding_types::{sampler, texture_2d, texture_3d, uniform_buffer, uniform_buffer_sized},
         *,
     },
     renderer::RenderDevice,
     texture::{FallbackImage, GpuImage},
-    view::{ColorGrading, ExtractedView, ViewTarget, ViewUniform},
+    view::{ColorGrading, ExtractedView, FinishedInOnePass, ViewTarget, ViewUniform},
     GpuResourceAppExt, Render, RenderApp, RenderStartup, RenderSystems,
 };
 use bevy_shader::{load_shader_library, Shader, ShaderDefVal};
@@ -148,6 +148,9 @@ pub fn check_tonemapping_none(
 #[derive(Resource)]
 pub struct TonemappingPipeline {
     texture_bind_group: BindGroupLayoutDescriptor,
+    /// mythics-engine patch: the picture is finished in one pass. The same with a vignette's
+    /// settings after it.
+    with_vignette: BindGroupLayoutDescriptor,
     sampler: Sampler,
     fullscreen_shader: FullscreenShader,
     fragment_shader: Handle<Shader>,
@@ -175,6 +178,8 @@ pub struct TonemappingPipelineKey {
     deband_dither: DebandDither,
     tonemapping: Tonemapping,
     flags: TonemappingPipelineKeyFlags,
+    /// mythics-engine patch: the picture is finished in one pass.
+    vignette: bool,
 }
 
 impl SpecializedRenderPipeline for TonemappingPipeline {
@@ -194,6 +199,10 @@ impl SpecializedRenderPipeline for TonemappingPipeline {
 
         if let DebandDither::Enabled = key.deband_dither {
             shader_defs.push("DEBAND_DITHER".into());
+        }
+
+        if key.vignette {
+            shader_defs.push("VIGNETTE_WITH_THE_TONE".into());
         }
 
         // Define shader flags depending on the color grading options in use.
@@ -256,7 +265,11 @@ impl SpecializedRenderPipeline for TonemappingPipeline {
         }
         RenderPipelineDescriptor {
             label: Some("tonemapping pipeline".into()),
-            layout: vec![self.texture_bind_group.clone()],
+            layout: vec![if key.vignette {
+                self.with_vignette.clone()
+            } else {
+                self.texture_bind_group.clone()
+            }],
             vertex: self.fullscreen_shader.to_vertex_state(),
             fragment: Some(FragmentState {
                 shader: self.fragment_shader.clone(),
@@ -296,9 +309,15 @@ pub fn init_tonemapping_pipeline(
     let tonemap_texture_bind_group =
         BindGroupLayoutDescriptor::new("tonemapping_hdr_texture_bind_group_layout", &entries);
 
+    // mythics-engine patch: the picture is finished in one pass.
+    entries = entries.extend_with_indices(((5, uniform_buffer_sized(false, None)),));
+    let with_vignette =
+        BindGroupLayoutDescriptor::new("tonemapping_and_vignette_bind_group_layout", &entries);
+
     let sampler = render_device.create_sampler(&SamplerDescriptor::default());
 
     commands.insert_resource(TonemappingPipeline {
+        with_vignette,
         texture_bind_group: tonemap_texture_bind_group,
         sampler,
         fullscreen_shader: fullscreen_shader.clone(),
@@ -311,7 +330,7 @@ pub struct ViewTonemappingPipeline(CachedRenderPipelineId);
 
 pub fn prepare_view_tonemapping_pipelines(
     mut commands: Commands,
-    pipeline_cache: Res<PipelineCache>,
+    mut pipeline_cache: ResMut<PipelineCache>,
     mut pipelines: ResMut<SpecializedRenderPipelines<TonemappingPipeline>>,
     upscaling_pipeline: Res<TonemappingPipeline>,
     view_targets: Query<
@@ -320,11 +339,13 @@ pub fn prepare_view_tonemapping_pipelines(
             &ExtractedView,
             Option<&Tonemapping>,
             Option<&DebandDither>,
+            &ViewTarget,
+            Option<&FinishedInOnePass>,
         ),
         With<ViewTarget>,
     >,
 ) {
-    for (entity, view, tonemapping, dither) in view_targets.iter() {
+    for (entity, view, tonemapping, dither, target, finished) in view_targets.iter() {
         // As an optimization, we omit parts of the shader that are unneeded.
         let mut flags = TonemappingPipelineKeyFlags::empty();
         flags.set(
@@ -343,12 +364,20 @@ pub fn prepare_view_tonemapping_pipelines(
         );
 
         let key = TonemappingPipelineKey {
-            target_format: view.target_format,
+            // mythics-engine patch: the picture is finished in one pass, on the window.
+            target_format: finished
+                .and_then(|_| target.out_texture_view_format())
+                .unwrap_or(view.target_format),
+            vignette: finished.is_some_and(|finished| finished.vignette.is_some()),
             deband_dither: *dither.unwrap_or(&DebandDither::Disabled),
             tonemapping: *tonemapping.unwrap_or(&Tonemapping::None),
             flags,
         };
         let pipeline = pipelines.specialize(&pipeline_cache, &upscaling_pipeline, key);
+        // As the upscaling's own is: a frame without it would show nothing.
+        if finished.is_some() {
+            pipeline_cache.block_on_render_pipeline(pipeline);
+        }
 
         commands
             .entity(entity)

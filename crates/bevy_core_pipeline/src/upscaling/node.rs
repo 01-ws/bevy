@@ -6,7 +6,7 @@ use bevy_render::{
     diagnostic::RecordDiagnostics,
     render_resource::{BindGroup, PipelineCache, RenderPassDescriptor, TextureViewId},
     renderer::{RenderContext, ViewQuery},
-    view::ViewTarget,
+    view::{FinishedInOnePass, IsOnTheWindow, ViewTarget},
 };
 
 // mythics-engine patch: the kept bind groups are held for each view, two
@@ -27,6 +27,10 @@ pub fn upscaling(
         &ViewTarget,
         &ViewUpscalingPipeline,
         Option<&ExtractedCamera>,
+        // mythics-engine patch: a camera draws on the window itself, and the picture is
+        // finished in one pass: there is nothing to bring to the window then.
+        Has<IsOnTheWindow>,
+        Has<FinishedInOnePass>,
     )>,
     // mythics-engine patch: the views there are, to let go of the bind
     // groups of one that is gone.
@@ -38,7 +42,10 @@ pub fn upscaling(
     mut ctx: RenderContext,
 ) {
     let view_entity = view.entity();
-    let (target, upscaling_target, camera) = view.into_inner();
+    let (target, upscaling_target, camera, is_on_the_window, is_finished) = view.into_inner();
+    if is_on_the_window || is_finished {
+        return;
+    }
 
     let clear_color = if let Some(camera) = camera {
         match camera.output_mode {

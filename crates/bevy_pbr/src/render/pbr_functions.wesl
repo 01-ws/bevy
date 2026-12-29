@@ -1014,6 +1014,11 @@ fn apply_fog(
     // fog shape that looks a bit fake
     let distance = length(view_to_world);
 
+    // mythics-engine patch: nothing is worked out for what lies before the fog begins.
+    if fog_params.mode == mesh_view_types::FOG_MODE_HEIGHT && distance <= min(fog_params.be.z, fog_params.bi.y) {
+        return input_color;
+    }
+
     // Calculate view_z for shadow cascade selection
     let view_pos = view_transformations::position_world_to_view(fragment_world_position);
     let view_z = view_pos.z;
@@ -1023,7 +1028,8 @@ fn apply_fog(
     let fragment_world_position_vec4 = vec4<f32>(fragment_world_position, 1.0);
 
     var scattering = vec3<f32>(0.0);
-    if fog_params.directional_light_color.a > 0.0 {
+    // mythics-engine patch: fog that thins with height has a glow of its own.
+    if fog_params.directional_light_color.a > 0.0 && fog_params.mode != mesh_view_types::FOG_MODE_HEIGHT {
         let view_to_world_normalized = view_to_world / distance;
         let n_directional_lights = view_bindings::lights.n_directional_lights;
         for (var i: u32 = 0u; i < n_directional_lights; i = i + 1u) {

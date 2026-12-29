@@ -41,7 +41,7 @@ use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_transform::components::GlobalTransform;
 use core::{
     ops::Range,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use wgpu::{
     BufferUsages, Color as WgpuColor, RenderPassColorAttachment, RenderPassDepthStencilAttachment,
@@ -790,6 +790,8 @@ pub struct ViewTarget {
     main_texture: Arc<AtomicUsize>,
     /// The final output attachment this view will present to, if available.
     out_texture: Option<OutputColorAttachment>,
+    /// mythics-engine patch: the picture is finished in one pass, and has been this frame.
+    finished: Arc<AtomicBool>,
 }
 
 /// Contains [`OutputColorAttachment`] used for each target present on any view in the current
@@ -798,6 +800,41 @@ pub struct ViewTarget {
 /// [`OutputColorAttachment`] to this resource before [`prepare_view_targets`] is called.
 #[derive(Resource, Default, Deref, DerefMut)]
 pub struct ViewTargetAttachments(HashMap<NormalizedRenderTarget, OutputColorAttachment>);
+
+/// mythics-engine patch: a camera draws on the window itself.
+///
+/// For a camera whose picture is only laid over what the cameras before it drew: an
+/// interface. Upstream draws it into a picture of its own as large as the window, cleared,
+/// and then lays that over the window, two passes over every pixel of the screen for a few
+/// signs and bars. With this on the camera it draws straight on the window, wherever it can:
+/// it is not the first to draw there, has no multisampling, no viewport and no [`Hdr`](bevy_camera::Hdr), and the
+/// window's picture is the display's own. Where it cannot it draws as upstream does.
+///
+/// Its clear colour is not used then, and nothing may read what it drew (a pass over its picture
+/// such as bloom).
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrawsOnTheWindow;
+
+/// mythics-engine patch: a camera draws on the window itself. `false` gives every camera a
+/// picture of its own, for one run measured both ways.
+pub static CAMERAS_DRAW_ON_THE_WINDOW: AtomicBool = AtomicBool::new(true);
+
+/// mythics-engine patch: a camera draws on the window itself. On a view of the render world
+/// that does so in this frame.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct IsOnTheWindow;
+
+/// mythics-engine patch: the picture is finished in one pass.
+///
+/// On a view of the render world, by whoever knows that nothing works on its picture after
+/// the tone curve but an interface: the curve's pass then writes to the window, with the vignette
+/// in it, and the passes of the effect stack and of the upscaling are left out. The interface is
+/// drawn on the window after it, and its view has to be given the window's format.
+#[derive(Component, Clone, Debug, Default)]
+pub struct FinishedInOnePass {
+    /// The vignette's settings, as `effect_stack/vignette.wesl` has them.
+    pub vignette: Option<crate::render_resource::Buffer>,
+}
 
 pub struct PostProcessWrite<'a> {
     pub source: &'a TextureView,
@@ -955,8 +992,24 @@ impl ViewTarget {
         }
     }
 
+    /// mythics-engine patch: the picture is finished in one pass.
+    /// The window's attachment for the pass that finishes the picture there. What is drawn
+    /// on this target afterwards ([`get_unsampled_color_attachment`](Self::get_unsampled_color_attachment):
+    /// an interface) is drawn on the window, and has to be in its format.
+    pub fn finish_on_the_window(&self) -> Option<RenderPassColorAttachment<'_>> {
+        let attachment = self.out_texture_color_attachment(Some(LinearRgba::BLACK))?;
+        self.finished.store(true, Ordering::SeqCst);
+        Some(attachment)
+    }
+
     /// Retrieve this target's "unsampled" main texture's color attachment.
     pub fn get_unsampled_color_attachment(&self) -> RenderPassColorAttachment<'_> {
+        // mythics-engine patch: the picture is finished in one pass.
+        if self.finished.load(Ordering::SeqCst)
+            && let Some(attachment) = self.out_texture_color_attachment(None)
+        {
+            return attachment;
+        }
         if self.main_texture.load(Ordering::SeqCst) == 0 {
             self.main_textures.a.get_unsampled_attachment()
         } else {
@@ -1475,14 +1528,19 @@ pub fn prepare_view_targets(
         &CameraMainTextureUsages,
         &Msaa,
         Option<&ResolvedCompositingSpace>,
+        // mythics-engine patch: a camera draws on the window itself.
+        (Has<DrawsOnTheWindow>, Has<IsOnTheWindow>),
     )>,
+    windows: Query<(MainEntity, &ExtractedWindow)>,
     view_target_attachments: Res<ViewTargetAttachments>,
     mut main_texture_atomics: Local<HashMap<MainTextureKey, Weak<AtomicUsize>>>,
 ) {
     main_texture_atomics.retain(|_, weak| weak.strong_count() > 0);
 
     let mut textures = <HashMap<_, _>>::default();
-    for (entity, camera, view, texture_usage, msaa, resolved_space) in cameras.iter() {
+    for (entity, camera, view, texture_usage, msaa, resolved_space, (wants_the_window, had_the_window)) in
+        cameras.iter()
+    {
         let Some(target_size) = camera.physical_target_size else {
             // If we don't have a target size, we can't create the main texture and have to bail
             commands.entity(entity).try_remove::<ViewTarget>();
@@ -1502,6 +1560,50 @@ pub fn prepare_view_targets(
         }
 
         let main_texture_format = view.target_format;
+
+        // mythics-engine patch: a camera draws on the window itself.
+        let itself = (wants_the_window
+            && CAMERAS_DRAW_ON_THE_WINDOW.load(Ordering::Relaxed)
+            && !camera.hdr
+            && camera.viewport.is_none()
+            && camera.sorted_camera_index_for_target > 0
+            && *msaa == Msaa::Off)
+            .then_some(())
+            .and(out_attachment)
+            .filter(|out| out.view_format == main_texture_format)
+            .and_then(|out| {
+                let Some(NormalizedRenderTarget::Window(window)) = &camera.target else {
+                    return None;
+                };
+                let (_, window) = windows.iter().find(|(e, _)| *e == window.entity())?;
+                let texture = window.own_texture()?;
+                Some((texture, out))
+            });
+        if let Some((texture, out)) = itself {
+            let picture = CachedTexture {
+                texture,
+                default_view: out.view.clone(),
+            };
+            let main_texture = Arc::new(AtomicUsize::new(0));
+            commands.entity(entity).insert((
+                IsOnTheWindow,
+                ViewTarget {
+                    main_texture: main_texture.clone(),
+                    main_textures: MainTargetTextures {
+                        a: ColorAttachment::new(picture.clone(), None, None, None),
+                        b: ColorAttachment::new(picture, None, None, None),
+                        main_texture,
+                    },
+                    main_texture_format,
+                    out_texture: Some(out.clone()),
+                    finished: Arc::default(),
+                },
+            ));
+            continue;
+        }
+        if had_the_window {
+            commands.entity(entity).remove::<IsOnTheWindow>();
+        }
 
         let clear_color = match camera.clear_color {
             ClearColorConfig::Custom(color) => Some(color),
@@ -1594,6 +1696,7 @@ pub fn prepare_view_targets(
             main_textures,
             main_texture_format,
             out_texture: out_attachment.cloned(),
+            finished: Arc::default(),
         });
     }
 }

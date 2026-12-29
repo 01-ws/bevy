@@ -82,6 +82,9 @@ pub struct ExtractedWindow {
     pub swap_chain_texture_view: Option<TextureView>,
     pub swap_chain_texture: Option<SurfaceTexture>,
     pub swap_chain_texture_format: Option<TextureFormat>,
+    /// mythics-engine patch: frames drawn past the screen, for measuring. The picture drawn
+    /// into while they are.
+    pub past_the_screen: Option<crate::render_resource::Texture>,
     /// This is an srgb view of [`ExtractedWindow::swap_chain_texture_format`]
     /// so that in shaders we are always in linear space.
     pub swap_chain_texture_view_format: Option<TextureFormat>,
@@ -112,6 +115,14 @@ impl ExtractedWindow {
         self.swap_chain_texture_view.is_some() && self.swap_chain_texture.is_some()
     }
 
+    /// mythics-engine patch: a camera draws on the window itself.
+    /// The window's own picture of this frame, where it is the display's.
+    pub fn own_texture(&self) -> Option<crate::render_resource::Texture> {
+        self.past_the_screen.clone().or_else(|| {
+            Some(self.swap_chain_texture.as_ref()?.texture.clone().into())
+        })
+    }
+
     pub fn present(&mut self, queue: &RenderQueue) {
         self.present_by(queue, None);
     }
@@ -131,6 +142,14 @@ impl ExtractedWindow {
         }
     }
 }
+
+/// mythics-engine patch: frames drawn past the screen, for measuring.
+///
+/// While it is `true` a window's cameras draw into a picture of the window's own size and
+/// format that is never shown, and no frame waits for the screen to give one back. The
+/// window keeps what it showed last.
+pub static FRAMES_ARE_DRAWN_PAST_THE_SCREEN: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 /// mythics-engine patch: a picture is shown from a thread of its own.
 /// `false` shows it from the render thread, as upstream does, for one run
@@ -275,6 +294,7 @@ fn extract_windows(
                     swap_chain_texture_view: None,
                     size_changed: false,
                     swap_chain_texture_format: None,
+                    past_the_screen: None,
                     swap_chain_texture_view_format: None,
                     present_mode_changed: false,
                     alpha_mode: window.composite_alpha_mode,
@@ -435,6 +455,8 @@ pub fn prepare_windows(
     render_device: Res<RenderDevice>,
     sorted_cameras: Res<crate::camera::SortedCameras>,
     #[cfg(target_os = "linux")] render_instance: Res<RenderInstance>,
+    // mythics-engine patch: frames drawn past the screen, for measuring.
+    mut past: Local<Option<(crate::render_resource::Texture, wgpu::Extent3d, TextureFormat)>>,
 ) {
     for (main_entity, mut window, maybe_surface_data) in &mut windows {
         // Skip acquiring a swap-chain texture for windows that no camera
@@ -460,6 +482,42 @@ pub fn prepare_windows(
         if surface_data.refused {
             continue;
         }
+
+        // mythics-engine patch: frames drawn past the screen, for measuring.
+        if FRAMES_ARE_DRAWN_PAST_THE_SCREEN.load(core::sync::atomic::Ordering::Relaxed) {
+            let size = wgpu::Extent3d {
+                width: window.physical_width,
+                height: window.physical_height,
+                depth_or_array_layers: 1,
+            };
+            let format = surface_data.configuration.format;
+            if past.as_ref().is_none_or(|(_, was, of)| *was != size || *of != format) {
+                let texture = render_device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("drawn past the screen"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[format.add_srgb_suffix()],
+                });
+                *past = Some((texture, size, format));
+            }
+            if let Some((texture, ..)) = past.as_ref() {
+                let view_format = Some(format.add_srgb_suffix());
+                window.swap_chain_texture = None;
+                window.past_the_screen = Some(texture.clone());
+                window.swap_chain_texture_view = Some(texture.create_view(&TextureViewDescriptor {
+                    format: view_format,
+                    ..default()
+                }));
+                window.swap_chain_texture_view_format = view_format;
+                window.swap_chain_texture_format = Some(format);
+            }
+            continue;
+        }
+        window.past_the_screen = None;
 
         // We didn't present the previous frame, so we can keep using our existing swapchain texture.
         if window.has_swapchain_texture() && !window.size_changed && !window.present_mode_changed {

@@ -6,7 +6,7 @@ use alloc::{boxed::Box, vec, vec::Vec};
 use bevy_utils::prelude::DebugName;
 use core::any::TypeId;
 
-pub use self::single_threaded::SingleThreadedExecutor;
+pub use self::single_threaded::{SingleThreadedExecutor, THE_NEXT_SYSTEMS_ARE_FETCHED};
 
 #[cfg(feature = "std")]
 pub use self::multi_threaded::{MainThreadExecutor, MultiThreadedExecutor};
