@@ -1,5 +1,5 @@
 use bevy_camera::{MainPassResolutionOverride, Viewport};
-use bevy_ecs::system::{Local, Res};
+use bevy_ecs::system::{Local, Query, Res};
 use bevy_math::{UVec2, Vec3Swizzles};
 use bevy_render::{
     camera::ExtractedCamera,
@@ -10,10 +10,10 @@ use bevy_render::{
         RenderPassDescriptor,
     },
     renderer::{RenderContext, ViewQuery},
-    view::{ViewDepthStencilTexture, ViewTarget, ViewUniformOffset},
+    view::{ExtractedView, ViewDepthStencilTexture, ViewTarget, ViewUniformOffset},
 };
 
-use crate::{resources::GpuAtmosphere, ViewLightsUniformOffset};
+use crate::{resources::GpuAtmosphere, ExtractedDirectionalLight, ViewLightsUniformOffset};
 
 use super::{
     resources::{
@@ -36,6 +36,15 @@ use super::{
 pub static FIXED_SKY_TABLES_ARE_KEPT: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(true);
 
+/// bevy-render-targets patch: the sky-view table is kept while the sky is the same.
+///
+/// It holds the sky by direction, and not by where the camera looks, so it changes with the
+/// air, the suns and the place the camera stands at ([`super::environment::sky_made_of`]).
+/// Its 80,000 texels were raymarched every frame; they were nearly all that was left of the
+/// pass. The aerial-view table does follow the camera and is made each frame.
+pub static SKY_VIEW_TABLE_IS_KEPT: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
 /// What the two fixed tables of one pair of textures were made of: all their
 /// bind groups bind (the textures themselves among it), the values the
 /// shaders read of the atmosphere and of the settings, and the device.
@@ -51,6 +60,9 @@ pub fn atmosphere_luts(
     // What each pair of textures holds. By texture and not by view: the
     // texture cache hands a view whichever textures are free.
     mut held: Local<Vec<FixedSkyTablesKey>>,
+    // The same of each sky-view table: its texture, and what it was made of.
+    mut skies: Local<Vec<(bevy_render::render_resource::TextureViewId, Vec<u64>)>>,
+    suns: Query<&ExtractedDirectionalLight>,
     view: ViewQuery<(
         &GpuAtmosphere,
         &GpuAtmosphereSettings,
@@ -60,6 +72,7 @@ pub fn atmosphere_luts(
         &AtmosphereTransformsOffset,
         &ViewUniformOffset,
         &ViewLightsUniformOffset,
+        &ExtractedView,
     )>,
     pipelines: Res<AtmosphereLutPipelines>,
     pipeline_cache: Res<PipelineCache>,
@@ -74,6 +87,7 @@ pub fn atmosphere_luts(
         atmosphere_transforms_offset,
         view_uniforms_offset,
         lights_uniforms_offset,
+        extracted_view,
     ) = view.into_inner();
 
     let (
@@ -181,6 +195,23 @@ pub fn atmosphere_luts(
 
     // Sky View LUT
 
+    // bevy-render-targets patch: the sky-view table is kept while the sky is the same. It is
+    // made of the fixed tables too: with those anew it is made anew.
+    let table = bind_groups.tables_key().sky_view_table();
+    let sky = super::environment::sky_made_of(
+        1.0, atmosphere, settings, bind_groups, extracted_view, &suns,
+    );
+    let sky_is_held = fixed_are_held
+        && SKY_VIEW_TABLE_IS_KEPT.load(core::sync::atomic::Ordering::Relaxed)
+        && skies.iter().any(|(of, held)| *of == table && *held == sky);
+    if !sky_is_held {
+        skies.retain(|(of, _)| *of != table);
+        if skies.len() >= 16 {
+            skies.clear();
+        }
+        skies.push((table, sky));
+        bevy_log::debug!("the sky-view table is made: {} held", skies.len());
+
     luts_pass.set_pipeline(sky_view_lut_pipeline);
     luts_pass.set_bind_group(
         0,
@@ -195,6 +226,7 @@ pub fn atmosphere_luts(
     );
 
     dispatch_2d(&mut luts_pass, settings.sky_view_lut_size);
+    }
 
     // Aerial View LUT
 

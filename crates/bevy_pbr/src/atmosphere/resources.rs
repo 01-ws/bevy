@@ -726,6 +726,11 @@ impl AtmosphereBindGroupsKey {
     pub(crate) fn fixed_tables(&self) -> [TextureViewId; 2] {
         [self.luts[0], self.luts[1]]
     }
+
+    /// bevy-render-targets patch: the sky-view table is kept while the sky is the same.
+    pub(crate) fn sky_view_table(&self) -> TextureViewId {
+        self.luts[2]
+    }
 }
 
 impl AtmosphereBindGroups {

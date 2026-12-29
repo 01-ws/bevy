@@ -81,9 +81,12 @@ impl AtmosphereProbeBindGroups {
 ///
 /// All that the sky's cubemap is drawn of, as bits: the atmosphere, its
 /// settings and tables, the device, the suns, how bright the view is exposed,
-/// and where it stands: to 8 m of height and 256 m along the ground, over
-/// which a sky some kilometres deep does not change to be seen.
-fn sky_made_of(
+/// and where it stands: to 256 m along the ground, over which a sky some
+/// kilometres deep does not change to be seen, and to `height_step` metres of
+/// height. 8 do for the light; the table the sky itself is drawn from has its
+/// horizon where the height puts it, and has 1.
+pub(super) fn sky_made_of(
+    height_step: f32,
     atmosphere: &GpuAtmosphere,
     settings: &GpuAtmosphereSettings,
     bind_groups: &crate::resources::AtmosphereBindGroups,
@@ -99,7 +102,7 @@ fn sky_made_of(
         mythics_patches::devices_made(),
         bind_groups.tables_bits(),
         bits((place.x / 256.0).round()),
-        bits((place.y / 8.0).round()),
+        bits((place.y / height_step).round()),
         bits((place.z / 256.0).round()),
         u64::from(settings.sky_view_lut_samples),
         u64::from(settings.sky_max_samples),
@@ -457,7 +460,7 @@ pub fn atmosphere_environment(
     // bevy-render-targets patch: the sky's light is kept. What the sky over
     // this view is made of, against what each of its cubemaps was drawn of.
     if let Ok((atmosphere, settings, bind_groups, seen_from)) = made_of.get(view_entity) {
-        let mut sky = sky_made_of(atmosphere, settings, bind_groups, seen_from, &suns);
+        let mut sky = sky_made_of(8.0, atmosphere, settings, bind_groups, seen_from, &suns);
         // The tables are drawn once their four pipelines are compiled, which can be after
         // this one is: a cubemap drawn before that is of an empty sky, and is no map to keep.
         let tables_are_drawn = [
