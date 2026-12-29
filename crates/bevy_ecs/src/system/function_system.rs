@@ -39,6 +39,9 @@ pub struct SystemMeta {
     pub(crate) system_span: Span,
     #[cfg(feature = "trace")]
     pub(crate) commands_span: Span,
+    // mythics-engine patch: spans for the profiler.
+    pub(crate) system_site: mythics_patches::spans::Site,
+    pub(crate) commands_site: mythics_patches::spans::Site,
 }
 
 impl SystemMeta {
@@ -54,6 +57,8 @@ impl SystemMeta {
             name,
             flags: SystemStateFlags::empty(),
             last_run: Tick::new(0),
+            system_site: mythics_patches::spans::Site::new(),
+            commands_site: mythics_patches::spans::Site::new(),
         }
     }
 
@@ -81,6 +86,8 @@ impl SystemMeta {
             self.commands_span = info_span!(parent: None, "system_commands", name = name);
         }
         self.name = new_name.into();
+        self.system_site = mythics_patches::spans::Site::new();
+        self.commands_site = mythics_patches::spans::Site::new();
     }
 
     /// Gets the last time this system was run.
@@ -686,6 +693,12 @@ where
 
         #[cfg(feature = "trace")]
         let _span_guard = self.system_meta.system_span.enter();
+        // mythics-engine patch: spans for the profiler.
+        let _timed = mythics_patches::spans::enter(
+            &self.system_meta.system_site,
+            mythics_patches::spans::Kind::System,
+            || alloc::format!("{}", self.system_meta.name),
+        );
 
         let input = F::In::from_inner(input);
 

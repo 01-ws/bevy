@@ -767,6 +767,15 @@ fn apply_deferred(
     world: &mut World,
     error_handler: ErrorHandler,
 ) -> Result<(), Box<dyn Any + Send>> {
+    // mythics-engine patch: spans for the profiler.
+    static APPLIED: mythics_patches::spans::Site = mythics_patches::spans::Site::new();
+    let _timed = (!unapplied_systems.is_clear()).then(|| {
+        mythics_patches::spans::enter(
+            &APPLIED,
+            mythics_patches::spans::Kind::Sync,
+            || "commands applied".into(),
+        )
+    });
     for system_index in unapplied_systems.ones() {
         // SAFETY: none of these systems are running, no other references exist
         let system = &mut unsafe { &mut *systems[system_index].get() }.system;
@@ -793,6 +802,15 @@ unsafe fn evaluate_and_fold_conditions(
     for_system: &ScheduleSystem,
     on_set: bool,
 ) -> bool {
+    // mythics-engine patch: spans for the profiler.
+    static ASKED: mythics_patches::spans::Site = mythics_patches::spans::Site::new();
+    let _timed = (!conditions.is_empty()).then(|| {
+        mythics_patches::spans::enter(
+            &ASKED,
+            mythics_patches::spans::Kind::Conditions,
+            || "conditions".into(),
+        )
+    });
     #[expect(
         clippy::unnecessary_fold,
         reason = "Short-circuiting here would prevent conditions from mutating their own state as needed."

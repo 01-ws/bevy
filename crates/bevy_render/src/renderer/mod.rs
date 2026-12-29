@@ -97,6 +97,8 @@ pub fn render_system(
 ) {
     #[cfg(feature = "trace")]
     let _span = info_span!("main_render_schedule").entered();
+    // mythics-engine patch: spans for the profiler.
+    let _timed = mythics_patches::spans::part("main_render_schedule");
 
     world.run_schedule(RenderGraph);
 
@@ -128,6 +130,8 @@ pub fn render_system(
     {
         #[cfg(feature = "trace")]
         let _span = info_span!("present_frames").entered();
+        // mythics-engine patch: spans for the profiler.
+        let _timed = mythics_patches::spans::part("present_frames");
 
         if let Ok((views, mut windows, render_queue, presenter)) = present_state.get_mut(world) {
             for (window_entity, mut window) in &mut windows {

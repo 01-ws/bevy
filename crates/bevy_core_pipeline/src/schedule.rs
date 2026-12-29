@@ -156,7 +156,10 @@ pub fn camera_driver(
 
     let mut camera_windows = EntityHashSet::default();
 
-    let diagnostics_enabled = world.contains_resource::<DiagnosticsRecorder>();
+    // mythics-engine patch: the passes are timed while that is asked for.
+    let diagnostics_enabled = world
+        .get_resource::<DiagnosticsRecorder>()
+        .is_some_and(DiagnosticsRecorder::is_on);
     let mut reached_root_camera = false;
     if diagnostics_enabled {
         let device = world.resource::<RenderDevice>().clone();
@@ -288,6 +291,8 @@ pub(crate) fn submit_pending_command_buffers(
     if buffers.peek().is_some() {
         #[cfg(feature = "trace")]
         let _span = info_span!("queue_submit", count = buffer_count).entered();
+        // mythics-engine patch: spans for the profiler.
+        let _timed = mythics_patches::spans::part("queue_submit");
         // mythics-engine patch: what the submission can be waited on by is
         // handed on. The engine's frame pacing submitted a second time, empty,
         // every frame, only to have one.

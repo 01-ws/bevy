@@ -234,6 +234,14 @@ impl SystemBuffer for CommandQueue {
     fn apply(&mut self, _system_meta: &SystemMeta, world: &mut World) {
         #[cfg(feature = "trace")]
         let _span_guard = _system_meta.commands_span.enter();
+        // mythics-engine patch: spans for the profiler. A queue with nothing in it is no span.
+        let _timed = (!self.is_empty()).then(|| {
+            mythics_patches::spans::enter(
+                &_system_meta.commands_site,
+                mythics_patches::spans::Kind::Commands,
+                || alloc::format!("{}", _system_meta.name),
+            )
+        });
         self.apply(world);
     }
 

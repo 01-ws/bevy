@@ -228,6 +228,15 @@ impl SingleThreadedExecutor {
         world: &mut World,
         error_handler: ErrorHandler,
     ) {
+        // mythics-engine patch: spans for the profiler.
+        static APPLIED: mythics_patches::spans::Site = mythics_patches::spans::Site::new();
+        let _timed = (!self.unapplied_systems.is_clear()).then(|| {
+            mythics_patches::spans::enter(
+                &APPLIED,
+                mythics_patches::spans::Kind::Sync,
+                || "commands applied".into(),
+            )
+        });
         for system_index in self.unapplied_systems.ones() {
             let system = &mut schedule.systems[system_index].system;
             #[cfg(not(feature = "std"))]
@@ -258,6 +267,15 @@ fn evaluate_and_fold_conditions(
     for_system: &ScheduleSystem,
     on_set: bool,
 ) -> bool {
+    // mythics-engine patch: spans for the profiler.
+    static ASKED: mythics_patches::spans::Site = mythics_patches::spans::Site::new();
+    let _timed = (!conditions.is_empty()).then(|| {
+        mythics_patches::spans::enter(
+            &ASKED,
+            mythics_patches::spans::Kind::Conditions,
+            || "conditions".into(),
+        )
+    });
     #[cfg(feature = "hotpatching")]
     let hotpatch_tick = world
         .get_resource_ref::<HotPatchChanges>()

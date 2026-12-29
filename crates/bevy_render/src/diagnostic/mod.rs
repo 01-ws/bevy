@@ -117,6 +117,10 @@ pub fn resolve_encoder(
     render_device: Res<RenderDevice>,
     mut pending_buffers: ResMut<PendingCommandBuffers>,
 ) {
+    // mythics-engine patch: the passes are timed while that is asked for.
+    if !recorder.is_on() {
+        return;
+    }
     let mut encoder =
         render_device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     recorder.resolve(&mut encoder);
