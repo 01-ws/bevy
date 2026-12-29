@@ -1325,16 +1325,17 @@ pub fn prepare_view_uniforms(
                 // present), we use the position of that camera as the LOD view
                 // position. This ensures that each rendered object has a shadow
                 // and that no invisible objects have shadows.
-                match extracted_view
+                // mythics-engine patch: that entity is the camera's in the main world, and was
+                // looked for among this world's: it was not found, or another view was.
+                extracted_view
                     .retained_view_entity
                     .auxiliary_entity
-                    .and_then(|entity| views.get(*entity).ok())
-                {
-                    Some((_, _, camera_view, _, _, _, _)) => {
-                        camera_view.world_from_view.translation()
-                    }
-                    None => shadow_lod_origin.0,
-                }
+                    .and_then(|camera| {
+                        views.iter().find(|(_, is_camera, view, ..)| {
+                            is_camera.is_some() && view.retained_view_entity.main_entity == camera
+                        })
+                    })
+                    .map_or(shadow_lod_origin.0, |(_, _, view, ..)| view.world_from_view.translation())
             }
         };
 

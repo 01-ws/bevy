@@ -300,6 +300,8 @@ impl KeptShadowMap {
 pub fn build_directional_light_cascades(
     directional_light_shadow_map: Res<DirectionalLightShadowMap>,
     views: Query<(Entity, &GlobalTransform, &Projection, &Camera)>,
+    // mythics-engine patch: a sun's shadow map that is kept, for whom
+    scene_views: Query<(), With<bevy_camera::Camera3d>>,
     mut lights: Query<(
         &GlobalTransform,
         &DirectionalLight,
@@ -331,7 +333,10 @@ pub fn build_directional_light_cascades(
         // mythics-engine patch: a sun's shadow map that is kept. Where it need not be
         // drawn again nothing of the light is touched, and nothing is extracted anew.
         if let Some(mut kept) = kept.filter(|_| cascades_config.bounds.len() == 1)
-            && let Some((_, _, world_from_view)) = views.first()
+            // Who walks is the camera that sees the scene, not the one of an interface
+            // over it, which stands still and may well be the first of them.
+            && let Some((_, _, world_from_view)) =
+                views.iter().find(|(view, ..)| scene_views.contains(*view)).or(views.first())
         {
             let now = time.as_ref().map_or(0.0, |time| time.elapsed_secs());
             let light = transform.rotation();
