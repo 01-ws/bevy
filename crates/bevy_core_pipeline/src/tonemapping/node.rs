@@ -30,6 +30,8 @@ pub struct TonemappingBindGroupCache {
     last_tonemapping: Option<Tonemapping>,
     /// mythics-engine patch: the picture is finished in one pass, with these settings.
     vignette: Option<BufferId>,
+    /// mythics-engine patch: and enlarged on its way.
+    upscaled: bool,
 }
 
 pub fn tonemapping(
@@ -105,8 +107,10 @@ pub fn tonemapping(
     };
     // Which layout the kept bind groups are of, and over whose settings.
     let vignette_id = vignette.map(|buffer| buffer.id());
-    if cache.vignette != vignette_id {
+    let upscaled = finished.is_some_and(|finished| finished.upscaled);
+    if cache.vignette != vignette_id || cache.upscaled != upscaled {
         cache.vignette = vignette_id;
+        cache.upscaled = upscaled;
         cache.cached.clear();
     }
 
@@ -130,14 +134,17 @@ pub fn tonemapping(
             let lut_bindings =
                 get_lut_bindings(&gpu_images, &tonemapping_luts, tonemapping, &fallback_image);
 
+            let layout = tonemapping_pipeline.layout(vignette.is_some(), upscaled);
+            let layout = pipeline_cache.get_bind_group_layout(layout);
+            let sampler = tonemapping_pipeline.sampler(upscaled);
             let bind_group = match vignette {
                 Some(vignette) => ctx.render_device().create_bind_group(
                     None,
-                    &pipeline_cache.get_bind_group_layout(&tonemapping_pipeline.with_vignette),
+                    &layout,
                     &BindGroupEntries::sequential((
                         view_uniforms_buffer,
                         source,
-                        &tonemapping_pipeline.sampler,
+                        sampler,
                         lut_bindings.0,
                         lut_bindings.1,
                         vignette.as_entire_binding(),
@@ -145,11 +152,11 @@ pub fn tonemapping(
                 ),
                 None => ctx.render_device().create_bind_group(
                     None,
-                    &pipeline_cache.get_bind_group_layout(&tonemapping_pipeline.texture_bind_group),
+                    &layout,
                     &BindGroupEntries::sequential((
                         view_uniforms_buffer,
                         source,
-                        &tonemapping_pipeline.sampler,
+                        sampler,
                         lut_bindings.0,
                         lut_bindings.1,
                     )),

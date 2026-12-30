@@ -832,6 +832,8 @@ pub struct IsOnTheWindow;
 #[derive(Component, Clone, Copy, Debug)]
 pub struct CanFinishInOnePass {
     pub with_vignette: bool,
+    /// The view is drawn smaller than the window, and enlarged by the same pass.
+    pub upscaled: bool,
 }
 
 /// mythics-engine patch: the picture is finished in one pass.
@@ -844,6 +846,8 @@ pub struct CanFinishInOnePass {
 pub struct FinishedInOnePass {
     /// The vignette's settings, as `effect_stack/vignette.wesl` has them.
     pub vignette: Option<crate::render_resource::Buffer>,
+    /// Enlarged on its way, as [`CanFinishInOnePass`] asked.
+    pub upscaled: bool,
 }
 
 pub struct PostProcessWrite<'a> {

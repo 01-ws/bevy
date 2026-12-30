@@ -151,9 +151,33 @@ pub struct TonemappingPipeline {
     /// mythics-engine patch: the picture is finished in one pass. The same with a vignette's
     /// settings after it.
     with_vignette: BindGroupLayoutDescriptor,
+    /// mythics-engine patch: the picture is enlarged on its way to the window. The same two, with
+    /// the picture read between its pixels.
+    upscaled: BindGroupLayoutDescriptor,
+    upscaled_with_vignette: BindGroupLayoutDescriptor,
+    between: Sampler,
     sampler: Sampler,
     fullscreen_shader: FullscreenShader,
     fragment_shader: Handle<Shader>,
+}
+
+impl TonemappingPipeline {
+    fn layout(&self, vignette: bool, upscaled: bool) -> &BindGroupLayoutDescriptor {
+        match (vignette, upscaled) {
+            (false, false) => &self.texture_bind_group,
+            (true, false) => &self.with_vignette,
+            (false, true) => &self.upscaled,
+            (true, true) => &self.upscaled_with_vignette,
+        }
+    }
+
+    fn sampler(&self, upscaled: bool) -> &Sampler {
+        if upscaled {
+            &self.between
+        } else {
+            &self.sampler
+        }
+    }
 }
 
 bitflags! {
@@ -180,6 +204,8 @@ pub struct TonemappingPipelineKey {
     flags: TonemappingPipelineKeyFlags,
     /// mythics-engine patch: the picture is finished in one pass.
     vignette: bool,
+    /// mythics-engine patch: and enlarged on its way.
+    upscaled: bool,
 }
 
 impl SpecializedRenderPipeline for TonemappingPipeline {
@@ -203,6 +229,10 @@ impl SpecializedRenderPipeline for TonemappingPipeline {
 
         if key.vignette {
             shader_defs.push("VIGNETTE_WITH_THE_TONE".into());
+        }
+
+        if key.upscaled {
+            shader_defs.push("UPSCALED_WITH_THE_TONE".into());
         }
 
         // Define shader flags depending on the color grading options in use.
@@ -265,11 +295,7 @@ impl SpecializedRenderPipeline for TonemappingPipeline {
         }
         RenderPipelineDescriptor {
             label: Some("tonemapping pipeline".into()),
-            layout: vec![if key.vignette {
-                self.with_vignette.clone()
-            } else {
-                self.texture_bind_group.clone()
-            }],
+            layout: vec![self.layout(key.vignette, key.upscaled).clone()],
             vertex: self.fullscreen_shader.to_vertex_state(),
             fragment: Some(FragmentState {
                 shader: self.fragment_shader.clone(),
@@ -316,8 +342,34 @@ pub fn init_tonemapping_pipeline(
 
     let sampler = render_device.create_sampler(&SamplerDescriptor::default());
 
+    // mythics-engine patch: the picture is enlarged on its way to the window, for which it is read
+    // between its pixels.
+    let mut entries = DynamicBindGroupLayoutEntries::new_with_indices(
+        ShaderStages::FRAGMENT,
+        (
+            (0, uniform_buffer::<ViewUniform>(true)),
+            (1, texture_2d(TextureSampleType::Float { filterable: true })),
+            (2, binding_types::sampler(SamplerBindingType::Filtering)),
+        ),
+    );
+    entries = entries.extend_with_indices(((3, lut_layout_entries[0]), (4, lut_layout_entries[1])));
+    let upscaled = BindGroupLayoutDescriptor::new("tonemapping_upscaled_bind_group_layout", &entries);
+    entries = entries.extend_with_indices(((5, uniform_buffer_sized(false, None)),));
+    let upscaled_with_vignette = BindGroupLayoutDescriptor::new(
+        "tonemapping_upscaled_and_vignette_bind_group_layout",
+        &entries,
+    );
+    let between = render_device.create_sampler(&SamplerDescriptor {
+        mag_filter: FilterMode::Linear,
+        min_filter: FilterMode::Linear,
+        ..default()
+    });
+
     commands.insert_resource(TonemappingPipeline {
         with_vignette,
+        upscaled,
+        upscaled_with_vignette,
+        between,
         texture_bind_group: tonemap_texture_bind_group,
         sampler,
         fullscreen_shader: fullscreen_shader.clone(),
@@ -371,6 +423,7 @@ pub fn prepare_view_tonemapping_pipelines(
         let key = TonemappingPipelineKey {
             target_format: view.target_format,
             vignette: false,
+            upscaled: false,
             deband_dither: *dither.unwrap_or(&DebandDither::Disabled),
             tonemapping: *tonemapping.unwrap_or(&Tonemapping::None),
             flags,
@@ -381,6 +434,7 @@ pub fn prepare_view_tonemapping_pipelines(
             let key = TonemappingPipelineKey {
                 target_format,
                 vignette: finish.with_vignette,
+                upscaled: finish.upscaled,
                 ..key
             };
             let finishing = pipelines.specialize(&pipeline_cache, &upscaling_pipeline, key);
