@@ -2,6 +2,8 @@ use crate::tonemapping::{
     TonemappingLuts, TonemappingPipeline, ViewFinishPipeline, ViewTonemappingPipeline,
 };
 
+use bevy_camera::ClearColor;
+use bevy_color::LinearRgba;
 use bevy_ecs::prelude::*;
 use bevy_render::{
     camera::ExtractedCamera,
@@ -50,6 +52,8 @@ pub fn tonemapping(
     fallback_image: Res<FallbackImage>,
     view_uniforms: Res<ViewUniforms>,
     tonemapping_luts: Res<TonemappingLuts>,
+    // mythics-engine patch: what is round a view that is a part of its window.
+    clear_color: Res<ClearColor>,
     mut cache: Local<TonemappingBindGroupCache>,
     mut ctx: RenderContext,
 ) {
@@ -86,7 +90,9 @@ pub fn tonemapping(
     // mythics-engine patch: the picture is finished in one pass. It is written to the window
     // then, and the main texture stays the one it was.
     let vignette = finished.and_then(|finished| finished.vignette.as_ref());
-    let on_the_window = finished.and_then(|_| target.finish_on_the_window());
+    let part = finished.and_then(|finished| finished.part);
+    let around = part.map_or(LinearRgba::BLACK, |_| clear_color.0.to_linear());
+    let on_the_window = finished.and_then(|_| target.finish_on_the_window(around));
     let (source, attachment) = match on_the_window {
         Some(attachment) => (target.main_texture_view(), attachment),
         None => {
@@ -192,6 +198,11 @@ pub fn tonemapping(
     {
         let mut render_pass = ctx.command_encoder().begin_render_pass(&pass_descriptor);
 
+        // mythics-engine patch: a view that is a part of its window goes to its place.
+        if let Some([x, y, width, height]) = part.map(|part| part.to_array()) {
+            render_pass.set_viewport(x as f32, y as f32, width as f32, height as f32, 0.0, 1.0);
+            render_pass.set_scissor_rect(x, y, width, height);
+        }
         render_pass.set_pipeline(pipeline);
         render_pass.set_bind_group(0, bind_group, &[view_uniform_offset.offset]);
         render_pass.draw(0..3, 0..1);

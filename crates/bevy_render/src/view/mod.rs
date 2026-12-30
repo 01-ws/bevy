@@ -848,6 +848,9 @@ pub struct FinishedInOnePass {
     pub vignette: Option<crate::render_resource::Buffer>,
     /// Enlarged on its way, as [`CanFinishInOnePass`] asked.
     pub upscaled: bool,
+    /// Where in the window it goes (`x`, `y`, width, height), where that is not all of it. The view's
+    /// picture holds the part alone.
+    pub part: Option<UVec4>,
 }
 
 pub struct PostProcessWrite<'a> {
@@ -1010,8 +1013,8 @@ impl ViewTarget {
     /// The window's attachment for the pass that finishes the picture there. What is drawn
     /// on this target afterwards ([`get_unsampled_color_attachment`](Self::get_unsampled_color_attachment):
     /// an interface) is drawn on the window, and has to be in its format.
-    pub fn finish_on_the_window(&self) -> Option<RenderPassColorAttachment<'_>> {
-        let attachment = self.out_texture_color_attachment(Some(LinearRgba::BLACK))?;
+    pub fn finish_on_the_window(&self, around: LinearRgba) -> Option<RenderPassColorAttachment<'_>> {
+        let attachment = self.out_texture_color_attachment(Some(around))?;
         self.finished.store(true, Ordering::SeqCst);
         Some(attachment)
     }

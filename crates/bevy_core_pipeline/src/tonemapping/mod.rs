@@ -438,6 +438,10 @@ pub fn prepare_view_tonemapping_pipelines(
                 ..key
             };
             let finishing = pipelines.specialize(&pipeline_cache, &upscaling_pipeline, key);
+            // The other of the two is made meanwhile, and nobody waits for it on the frame a view
+            // begins to be enlarged or is drawn whole again.
+            let upscaled = !key.upscaled;
+            pipelines.specialize(&pipeline_cache, &upscaling_pipeline, TonemappingPipelineKey { upscaled, ..key });
             // Waited for as the upscaling's own is. Its shader may still be on its way: then
             // the view has none yet.
             pipeline_cache.block_on_render_pipeline(finishing);
