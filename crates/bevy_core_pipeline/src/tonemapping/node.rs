@@ -1,4 +1,6 @@
-use crate::tonemapping::{TonemappingLuts, TonemappingPipeline, ViewTonemappingPipeline};
+use crate::tonemapping::{
+    TonemappingLuts, TonemappingPipeline, ViewFinishPipeline, ViewTonemappingPipeline,
+};
 
 use bevy_ecs::prelude::*;
 use bevy_render::{
@@ -38,6 +40,7 @@ pub fn tonemapping(
         &ViewTonemappingPipeline,
         &Tonemapping,
         Option<&FinishedInOnePass>,
+        Option<&ViewFinishPipeline>,
     )>,
     pipeline_cache: Res<PipelineCache>,
     tonemapping_pipeline: Res<TonemappingPipeline>,
@@ -48,8 +51,15 @@ pub fn tonemapping(
     mut cache: Local<TonemappingBindGroupCache>,
     mut ctx: RenderContext,
 ) {
-    let (camera, view_uniform_offset, target, view_tonemapping_pipeline, tonemapping, finished) =
-        view.into_inner();
+    let (
+        camera,
+        view_uniform_offset,
+        target,
+        view_tonemapping_pipeline,
+        tonemapping,
+        finished,
+        finish_pipeline,
+    ) = view.into_inner();
 
     if !tonemapping.is_enabled() {
         return;
@@ -59,7 +69,12 @@ pub fn tonemapping(
         return;
     }
 
-    let Some(pipeline) = pipeline_cache.get_render_pipeline(view_tonemapping_pipeline.0) else {
+    // mythics-engine patch: the picture is finished in one pass, with a pipeline of its own.
+    let pipeline_id = match (finished, finish_pipeline) {
+        (Some(_), Some(pipeline)) => pipeline.0,
+        _ => view_tonemapping_pipeline.0,
+    };
+    let Some(pipeline) = pipeline_cache.get_render_pipeline(pipeline_id) else {
         return;
     };
 

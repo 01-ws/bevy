@@ -826,6 +826,16 @@ pub struct IsOnTheWindow;
 
 /// mythics-engine patch: the picture is finished in one pass.
 ///
+/// On a view of the render world that could be: the pipeline for it is made, and once it is there
+/// the view is given a `ViewFinishPipeline` (`bevy_core_pipeline`). Before that a view is not
+/// to be [`FinishedInOnePass`]: its interface would be drawn for a window it is not drawn on.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct CanFinishInOnePass {
+    pub with_vignette: bool,
+}
+
+/// mythics-engine patch: the picture is finished in one pass.
+///
 /// On a view of the render world, by whoever knows that nothing works on its picture after
 /// the tone curve but an interface: the curve's pass then writes to the window, with the vignette
 /// in it, and the passes of the effect stack and of the upscaling are left out. The interface is

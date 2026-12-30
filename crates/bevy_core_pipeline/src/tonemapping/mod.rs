@@ -18,7 +18,7 @@ use bevy_render::{
     },
     renderer::RenderDevice,
     texture::{FallbackImage, GpuImage},
-    view::{ColorGrading, ExtractedView, FinishedInOnePass, ViewTarget, ViewUniform},
+    view::{ColorGrading, CanFinishInOnePass, ExtractedView, ViewTarget, ViewUniform},
     GpuResourceAppExt, Render, RenderApp, RenderStartup, RenderSystems,
 };
 use bevy_shader::{load_shader_library, Shader, ShaderDefVal};
@@ -328,6 +328,11 @@ pub fn init_tonemapping_pipeline(
 #[derive(Component)]
 pub struct ViewTonemappingPipeline(CachedRenderPipelineId);
 
+/// mythics-engine patch: the picture is finished in one pass. The pipeline that does so, on a
+/// view that asked for it ([`CanFinishInOnePass`]), once it has been made.
+#[derive(Component)]
+pub struct ViewFinishPipeline(CachedRenderPipelineId);
+
 pub fn prepare_view_tonemapping_pipelines(
     mut commands: Commands,
     mut pipeline_cache: ResMut<PipelineCache>,
@@ -340,12 +345,12 @@ pub fn prepare_view_tonemapping_pipelines(
             Option<&Tonemapping>,
             Option<&DebandDither>,
             &ViewTarget,
-            Option<&FinishedInOnePass>,
+            Option<&CanFinishInOnePass>,
         ),
         With<ViewTarget>,
     >,
 ) {
-    for (entity, view, tonemapping, dither, target, finished) in view_targets.iter() {
+    for (entity, view, tonemapping, dither, target, finish) in view_targets.iter() {
         // As an optimization, we omit parts of the shader that are unneeded.
         let mut flags = TonemappingPipelineKeyFlags::empty();
         flags.set(
@@ -364,19 +369,29 @@ pub fn prepare_view_tonemapping_pipelines(
         );
 
         let key = TonemappingPipelineKey {
-            // mythics-engine patch: the picture is finished in one pass, on the window.
-            target_format: finished
-                .and_then(|_| target.out_texture_view_format())
-                .unwrap_or(view.target_format),
-            vignette: finished.is_some_and(|finished| finished.vignette.is_some()),
+            target_format: view.target_format,
+            vignette: false,
             deband_dither: *dither.unwrap_or(&DebandDither::Disabled),
             tonemapping: *tonemapping.unwrap_or(&Tonemapping::None),
             flags,
         };
         let pipeline = pipelines.specialize(&pipeline_cache, &upscaling_pipeline, key);
-        // As the upscaling's own is: a frame without it would show nothing.
-        if finished.is_some() {
-            pipeline_cache.block_on_render_pipeline(pipeline);
+        // mythics-engine patch: the picture is finished in one pass, on the window.
+        if let (Some(finish), Some(target_format)) = (finish, target.out_texture_view_format()) {
+            let key = TonemappingPipelineKey {
+                target_format,
+                vignette: finish.with_vignette,
+                ..key
+            };
+            let finishing = pipelines.specialize(&pipeline_cache, &upscaling_pipeline, key);
+            // Waited for as the upscaling's own is. Its shader may still be on its way: then
+            // the view has none yet.
+            pipeline_cache.block_on_render_pipeline(finishing);
+            if pipeline_cache.get_render_pipeline(finishing).is_some() {
+                commands.entity(entity).insert(ViewFinishPipeline(finishing));
+            } else {
+                commands.entity(entity).remove::<ViewFinishPipeline>();
+            }
         }
 
         commands
