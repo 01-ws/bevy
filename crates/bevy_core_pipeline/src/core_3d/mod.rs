@@ -90,8 +90,8 @@ use crate::{
     },
     prepass::{
         AlphaMask3dPrepass, DeferredPrepass, DeferredPrepassDoubleBuffer, DepthPrepass,
-        DepthPrepassDoubleBuffer, DepthPrepassShared, DEPTH_IS_WRITTEN_AFTER_THE_PREPASS,
-        DEPTH_PREPASS_CAN_BE_SHARED, MotionVectorPrepass, NormalPrepass, Opaque3dPrepass,
+        DepthPrepassDoubleBuffer, DepthPrepassLater, DepthPrepassShared,
+        DEPTH_IS_WRITTEN_AFTER_THE_PREPASS, DEPTH_PREPASS_CAN_BE_LATER, DEPTH_PREPASS_CAN_BE_SHARED, MotionVectorPrepass, NormalPrepass, Opaque3dPrepass,
         OpaqueNoLightmap3dBatchSetKey, OpaqueNoLightmap3dBinKey, ViewPrepassTextures,
         MOTION_VECTOR_PREPASS_FORMAT, NORMAL_PREPASS_FORMAT,
     },
@@ -569,6 +569,7 @@ pub fn extract_camera_prepass_phase(
                 Has<DeferredPrepassDoubleBuffer>,
                 (
                     Has<DepthPrepassShared>,
+                    Has<DepthPrepassLater>,
                     Has<OrderIndependentTransparencySettings>,
                     Has<OcclusionCulling>,
                 ),
@@ -592,7 +593,7 @@ pub fn extract_camera_prepass_phase(
         deferred_prepass,
         depth_prepass_double_buffer,
         deferred_prepass_double_buffer,
-        (depth_prepass_shared, order_independent, occlusion_culling),
+        (depth_prepass_shared, depth_prepass_later, order_independent, occlusion_culling),
     ) in cameras_3d.iter()
     {
         if !camera.is_active {
@@ -610,7 +611,18 @@ pub fn extract_camera_prepass_phase(
         // This is the main 3D camera, so we use the first subview index (0).
         let retained_view_entity = RetainedViewEntity::new(main_entity.into(), None, 0);
 
-        if depth_prepass || normal_prepass || motion_vector_prepass {
+        // mythics-engine patch: the depth is drawn with the picture and not before it.
+        let depth_prepass_later = depth_prepass_later
+            && depth_prepass
+            && !normal_prepass
+            && !motion_vector_prepass
+            && !deferred_prepass
+            && !depth_prepass_double_buffer
+            && !order_independent
+            && !occlusion_culling
+            && DEPTH_PREPASS_CAN_BE_LATER.load(Ordering::Relaxed);
+
+        if (depth_prepass || normal_prepass || motion_vector_prepass) && !depth_prepass_later {
             opaque_3d_prepass_phases
                 .prepare_for_new_frame(retained_view_entity, gpu_preprocessing_mode);
             alpha_mask_3d_prepass_phases
@@ -668,7 +680,13 @@ pub fn extract_camera_prepass_phase(
         }
 
         // mythics-engine patch: said here once a frame, for all that reads it.
+        if depth_prepass_later {
+            camera_commands.insert(DepthPrepassLater);
+        } else {
+            camera_commands.remove::<DepthPrepassLater>();
+        }
         if depth_prepass_shared
+            && !depth_prepass_later
             && depth_prepass
             && !deferred_prepass
             && !depth_prepass_double_buffer
@@ -824,6 +842,7 @@ pub fn prepare_prepass_textures(
         Has<DepthPrepassDoubleBuffer>,
         Has<DeferredPrepassDoubleBuffer>,
         Option<&ViewDepthStencilTexture>,
+        Has<DepthPrepassLater>,
     )>,
 ) {
     let motion_vector_storage_binding = render_adapter
@@ -850,9 +869,12 @@ pub fn prepare_prepass_textures(
         depth_prepass_double_buffer,
         deferred_prepass_double_buffer,
         view_depth,
+        depth_prepass_later,
     ) in &views_3d
     {
-        if !opaque_3d_prepass_phases.contains_key(&view.retained_view_entity)
+        // mythics-engine patch: a prepass drawn with the picture has its texture and no phases.
+        if !depth_prepass_later
+            && !opaque_3d_prepass_phases.contains_key(&view.retained_view_entity)
             && !alpha_mask_3d_prepass_phases.contains_key(&view.retained_view_entity)
             && !opaque_3d_deferred_phases.contains_key(&view.retained_view_entity)
             && !alpha_mask_3d_deferred_phases.contains_key(&view.retained_view_entity)

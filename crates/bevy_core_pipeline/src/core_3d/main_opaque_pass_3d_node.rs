@@ -1,5 +1,6 @@
 use crate::{
     core_3d::Opaque3d,
+    prepass::{DepthPrepassLater, ViewPrepassTextures},
     skybox::{SkyboxBindGroup, SkyboxPipelineId},
 };
 use bevy_camera::{MainPassResolutionOverride, Viewport};
@@ -29,6 +30,8 @@ pub fn main_opaque_pass_3d(
         Option<&SkyboxBindGroup>,
         &ViewUniformOffset,
         Option<&MainPassResolutionOverride>,
+        // mythics-engine patch: the depth is drawn with the picture and not before it.
+        (Has<DepthPrepassLater>, Option<&ViewPrepassTextures>),
     )>,
     opaque_phases: Res<ViewBinnedRenderPhases<Opaque3d>>,
     alpha_mask_phases: Res<ViewBinnedRenderPhases<AlphaMask3d>>,
@@ -46,6 +49,7 @@ pub fn main_opaque_pass_3d(
         skybox_bind_group,
         view_uniform_offset,
         resolution_override,
+        (is_depth_later, prepass_textures),
     ) = view.into_inner();
 
     let (Some(opaque_phase), Some(alpha_mask_phase)) = (
@@ -111,4 +115,20 @@ pub fn main_opaque_pass_3d(
     }
 
     pass_span.end(&mut render_pass);
+    drop(render_pass);
+
+    // mythics-engine patch: the depth is drawn with the picture and not before it. What is drawn
+    // from here on reads it where the prepass would have left it.
+    if is_depth_later
+        && let Some(textures) = prepass_textures
+        && let Some(prepass_depth) = &textures.depth
+    {
+        let copy_span = diagnostics.time_span(ctx.command_encoder(), "prepass_depth_copy");
+        ctx.command_encoder().copy_texture_to_texture(
+            depth.texture().as_image_copy(),
+            prepass_depth.texture.texture.as_image_copy(),
+            textures.size,
+        );
+        copy_span.end(ctx.command_encoder());
+    }
 }

@@ -5,7 +5,6 @@ use fixedbitset::FixedBitSet;
 
 #[cfg(feature = "trace")]
 use alloc::string::ToString as _;
-use alloc::vec::Vec;
 #[cfg(feature = "trace")]
 use tracing::info_span;
 
@@ -24,42 +23,6 @@ use crate::{
 use crate::{change_detection::DetectChanges, HotPatchChanges};
 
 use super::__rust_begin_short_backtrace;
-
-/// mythics-engine patch: the next systems are fetched before their turn.
-///
-/// A frame runs some two thousand systems, most of them small, and each lies in memory of
-/// its own. `false` leaves the processor to find them when it gets there, as upstream does.
-pub static THE_NEXT_SYSTEMS_ARE_FETCHED: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(true);
-
-/// mythics-engine patch: how many systems ahead one is fetched.
-const FETCHED_AHEAD: usize = 3;
-
-/// mythics-engine patch: of one system, no more than so many bytes are fetched.
-const MOST_FETCHED: usize = 512;
-
-/// mythics-engine patch: asks for the memory of a system that will run soon, and waits for nothing.
-#[inline(always)]
-fn fetch(system: &ScheduleSystem, bytes: u16) {
-    let first = (&raw const **system).cast::<u8>();
-    let mut at = 0;
-    while at < usize::from(bytes) {
-        let line = first.wrapping_add(at);
-        #[cfg(all(target_arch = "x86_64", target_feature = "sse"))]
-        // SAFETY: a hint to the processor, which reads nothing and cannot fault.
-        unsafe {
-            core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(line.cast());
-        }
-        #[cfg(target_arch = "aarch64")]
-        // SAFETY: a hint to the processor, which reads nothing and cannot fault.
-        unsafe {
-            core::arch::asm!("prfm pldl1keep, [{0}]", in(reg) line, options(nostack, preserves_flags, readonly));
-        }
-        #[cfg(not(any(all(target_arch = "x86_64", target_feature = "sse"), target_arch = "aarch64")))]
-        let _ = line;
-        at += 64;
-    }
-}
 
 /// Runs the schedule using a single thread.
 ///
@@ -86,8 +49,6 @@ pub struct SingleThreadedExecutor {
     sync_points: FixedBitSet,
     with_buffers: FixedBitSet,
     unconditional: FixedBitSet,
-    /// mythics-engine patch: how much of each system is worth fetching ahead ([`fetch`]).
-    sizes: Vec<u16>,
 }
 
 impl SystemExecutor for SingleThreadedExecutor {
@@ -102,11 +63,6 @@ impl SystemExecutor for SingleThreadedExecutor {
         self.sync_points = FixedBitSet::with_capacity(sys_count);
         self.with_buffers = FixedBitSet::with_capacity(sys_count);
         self.unconditional = FixedBitSet::with_capacity(sys_count);
-        self.sizes = schedule
-            .systems
-            .iter()
-            .map(|system| size_of_val(&*system.system).min(MOST_FETCHED) as u16)
-            .collect();
         for (index, system) in schedule.systems.iter().enumerate() {
             let system = &system.system;
             self.sync_points.set(index, is_apply_deferred(&**system));
@@ -140,13 +96,7 @@ impl SystemExecutor for SingleThreadedExecutor {
             .map(|r| r.last_changed())
             .unwrap_or_default();
 
-        // mythics-engine patch: the next systems are fetched before their turn.
-        let is_fetching =
-            THE_NEXT_SYSTEMS_ARE_FETCHED.load(core::sync::atomic::Ordering::Relaxed);
         for system_index in 0..schedule.systems.len() {
-            if is_fetching && let Some(soon) = schedule.systems.get(system_index + FETCHED_AHEAD) {
-                fetch(&soon.system, self.sizes[system_index + FETCHED_AHEAD]);
-            }
             let system = &mut schedule.systems[system_index].system;
 
             // mythics-engine patch: a system nothing decides about runs.
@@ -269,7 +219,6 @@ impl SingleThreadedExecutor {
             sync_points: FixedBitSet::new(),
             with_buffers: FixedBitSet::new(),
             unconditional: FixedBitSet::new(),
-            sizes: Vec::new(),
         }
     }
 

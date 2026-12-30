@@ -109,6 +109,27 @@ pub struct DepthPrepassDoubleBuffer;
 #[reflect(Component, Default, Clone)]
 pub struct DepthPrepassShared;
 
+/// mythics-engine patch: the depth is drawn with the picture and not before it.
+///
+/// A camera's [`DepthPrepass`] has two uses: what is hidden is not shaded, and what is drawn after
+/// the scene (water, decals) can read how far off the scene is. A chip that draws tile by tile and
+/// sorts a tile's surfaces before it shades one (Apple's) has no need of the first, and draws
+/// everything twice for the second. With this component the prepass is not drawn; the main pass
+/// writes the depth, and it is copied to the prepass's texture after the opaque things, before
+/// anything reads it. The readers find the same values there.
+///
+/// It does nothing without a [`DepthPrepass`], and nothing beside the prepasses of normals, motion
+/// vectors and the deferred ones, a prepass kept for the next frame, order-independent
+/// transparency or occlusion culling. An opaque material that itself reads the depth would find
+/// the last frame's.
+#[derive(Component, Default, Reflect, Clone, Copy)]
+#[reflect(Component, Default, Clone)]
+pub struct DepthPrepassLater;
+
+/// mythics-engine patch: whether [`DepthPrepassLater`] is heeded.
+pub static DEPTH_PREPASS_CAN_BE_LATER: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
 /// mythics-engine patch: whether [`DepthPrepassShared`] is heeded. Off, every prepass's
 /// depth is copied, as upstream.
 pub static DEPTH_PREPASS_CAN_BE_SHARED: core::sync::atomic::AtomicBool =
