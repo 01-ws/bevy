@@ -143,11 +143,17 @@ impl ExtractedWindow {
     }
 }
 
+/// mythics-engine patch: frames drawn past the screen, for measuring. As many may be under
+/// way on the card when the next is begun.
+const FRAMES_PAST_THE_SCREEN: usize = 2;
+
 /// mythics-engine patch: frames drawn past the screen, for measuring.
 ///
 /// While it is `true` a window's cameras draw into a picture of the window's own size and
 /// format that is never shown, and no frame waits for the screen to give one back. The
-/// window keeps what it showed last.
+/// window keeps what it showed last. As with a screen no more than two are under way: the
+/// processor would else run ahead of a slower card for as long as this lasts, and once it is
+/// some seconds ahead Windows takes the card for hung and the device is lost.
 pub static FRAMES_ARE_DRAWN_PAST_THE_SCREEN: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
@@ -390,6 +396,12 @@ pub struct SurfaceData {
     refused: bool,
 }
 
+/// mythics-engine patch: a window is without a swapchain because it was refused one. It
+/// is `true` for as long as that lasts, for an application to put the window into a mode it is
+/// given one in.
+pub static A_WINDOW_IS_REFUSED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// mythics-engine patch: how long a window refused a swapchain is given
 /// a new surface each frame before the refusal is left to wgpu, as upstream
 /// leaves the first one.
@@ -457,6 +469,8 @@ pub fn prepare_windows(
     #[cfg(target_os = "linux")] render_instance: Res<RenderInstance>,
     // mythics-engine patch: frames drawn past the screen, for measuring.
     mut past: Local<Option<(crate::render_resource::Texture, wgpu::Extent3d, TextureFormat)>>,
+    mut under_way: Local<alloc::collections::VecDeque<wgpu::SubmissionIndex>>,
+    render_queue: Res<crate::renderer::RenderQueue>,
 ) {
     for (main_entity, mut window, maybe_surface_data) in &mut windows {
         // Skip acquiring a swap-chain texture for windows that no camera
@@ -485,6 +499,15 @@ pub fn prepare_windows(
 
         // mythics-engine patch: frames drawn past the screen, for measuring.
         if FRAMES_ARE_DRAWN_PAST_THE_SCREEN.load(core::sync::atomic::Ordering::Relaxed) {
+            // The mark is after all of the frame before.
+            under_way.push_back(render_queue.submit([]));
+            while under_way.len() > FRAMES_PAST_THE_SCREEN {
+                let submission_index = under_way.pop_front();
+                let wait = wgpu::PollType::Wait { submission_index, timeout: None };
+                if let Err(error) = render_device.poll(wait) {
+                    warn!("The card was not waited for: {error}");
+                }
+            }
             let size = wgpu::Extent3d {
                 width: window.physical_width,
                 height: window.physical_height,
@@ -518,6 +541,7 @@ pub fn prepare_windows(
             continue;
         }
         window.past_the_screen = None;
+        under_way.clear();
 
         // We didn't present the previous frame, so we can keep using our existing swapchain texture.
         if window.has_swapchain_texture() && !window.size_changed && !window.present_mode_changed {
@@ -634,6 +658,7 @@ pub fn create_surfaces(
     // to the display, and a surface is not configured under it.
     finish_showing(presenter);
     refused.retain(|entity, _| windows.contains(*entity));
+    A_WINDOW_IS_REFUSED.store(!refused.is_empty(), core::sync::atomic::Ordering::Relaxed);
     for (entity, mut window, handle, mut maybe_surface_data) in &mut windows {
         // mythics-engine patch: a surface refused a swapchain is dropped
         // here and the window given a new one in the next frame, which is
