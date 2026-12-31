@@ -1,5 +1,5 @@
 import package::atmosphere::{
-    bindings::{view, settings},
+    bindings::{atmosphere, view, settings},
     bruneton_functions::sample_transmittance_lut_segment,
     functions::{
         sample_transmittance_lut,
@@ -29,6 +29,9 @@ struct RenderSkyOutput {
     @location(0) inscattering: vec4<f32>,
 }
 
+// How far over the horizon the lowest ray looks, as the sine of its angle: a fifth of a degree.
+const JUST_OVER_THE_HORIZON: f32 = 0.0035;
+
 struct Air {
     inscattering: vec3<f32>,
     transmittance: vec3<f32>,
@@ -36,11 +39,24 @@ struct Air {
 
 // What a ray that meets nothing shows: the sky, and the sun's disc through the air. The sun's
 // radiance is handed in, taken where the control flow is uniform (it reads a derivative).
-fn air_of_sky(uv: vec2<f32>, ray_dir_ws: vec3<f32>, sun_radiance: vec3<f32>) -> Air {
+//
+// Under the horizon that would be the bare ground of the planet, one flat colour up to a hard
+// line. A scene ends somewhere before it, so what is seen there is the haze of the horizon.
+fn air_of_sky(uv: vec2<f32>, ray_toward: vec3<f32>, sun_radiance: vec3<f32>) -> Air {
     let world_pos = get_view_position();
     let r = length(world_pos);
     let up = normalize(world_pos);
-    let mu = dot(ray_dir_ws, up);
+    let ground = min(atmosphere.inner_radius / r, 1.0);
+    let lowest = JUST_OVER_THE_HORIZON - sqrt(max(1.0 - ground * ground, 0.0));
+    var ray_dir_ws = ray_toward;
+    var mu = dot(ray_dir_ws, up);
+    if mu < lowest {
+        let level = ray_dir_ws - up * mu;
+        // Straight down there is no way it leans; any will do.
+        let along = select(vec3(1.0, 0.0, 0.0), level, dot(level, level) > 1e-8);
+        ray_dir_ws = normalize(normalize(along) * sqrt(1.0 - lowest * lowest) + up * lowest);
+        mu = lowest;
+    }
     let ray_dir_as = direction_world_to_atmosphere(ray_dir_ws);
     var transmittance = sample_transmittance_lut(r, mu);
     var inscattering = sample_sky_view_lut(r, ray_dir_as);
