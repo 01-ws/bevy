@@ -365,6 +365,12 @@ pub fn extract_generated_environment_map_entities(
         let diffuse_map = diffuse_map.unwrap();
         let specular_map = specular_map.unwrap();
 
+        // mythics-engine patch: for the frame between another cubemap and the maps made for it, the
+        // two do not go together: what was drawn before stands.
+        if specular_map.texture_descriptor.size.width != env_map.texture_descriptor.size.width {
+            continue;
+        }
+
         let render_filtered_env_map = RenderEnvironmentMap {
             environment_map: env_map.clone(),
             diffuse_map: diffuse_map.clone(),
@@ -1200,9 +1206,16 @@ pub fn filtering_system(
 pub fn generate_environment_map_light(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
-    query: Query<(Entity, &GeneratedEnvironmentMapLight), Without<EnvironmentMapLight>>,
+    // mythics-engine patch: a map made for a cubemap of another size is made again. Upstream leaves
+    // an entity that has a map alone, and the levels of a larger cubemap were then written into
+    // levels the kept map does not have: a validation error, which ends the application.
+    query: Query<(
+        Entity,
+        &GeneratedEnvironmentMapLight,
+        Option<&EnvironmentMapLight>,
+    )>,
 ) {
-    for (entity, filtered_env_map) in &query {
+    for (entity, filtered_env_map, made) in &query {
         // Validate and fetch the source cubemap so we can size our targets correctly
         let Some(src_image) = images.get(&filtered_env_map.environment_map) else {
             // Texture not ready yet – try again next frame
@@ -1210,6 +1223,15 @@ pub fn generate_environment_map_light(
         };
 
         let base_size = src_image.texture_descriptor.size.width;
+
+        // mythics-engine patch: see the query. A map whose image is gone is taken as it is.
+        if made.is_some_and(|made| {
+            images
+                .get(&made.specular_map)
+                .is_none_or(|map| map.texture_descriptor.size.width == base_size)
+        }) {
+            continue;
+        }
 
         // Sanity checks – square, power-of-two, ≤ 8192
         if src_image.texture_descriptor.size.height != base_size
