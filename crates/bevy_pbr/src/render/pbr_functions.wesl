@@ -130,7 +130,8 @@ fn prepare_world_normal(
     is_front: bool,
 ) -> vec3<f32> {
     var output: vec3<f32> = world_normal;
-    @if(!VERTEX_TANGENTS && !STANDARD_MATERIAL_NORMAL_MAP)
+    // mythics-engine patch: nor is the normal map read with `PlainLight`, where a back face was lit as a front.
+    @if((!VERTEX_TANGENTS && !STANDARD_MATERIAL_NORMAL_MAP) || (PLAIN_LIGHT && !STANDARD_MATERIAL_SPECULAR_TRANSMISSION))
     // NOTE: When NOT using normal-mapping, if looking at the back face of a double-sided
     // material, the normal needs to be inverted. This is a branchless version of that.
     output = (f32(!double_sided || is_front) * 2.0 - 1.0) * output;
