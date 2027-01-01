@@ -2,7 +2,6 @@ use bevy_asset::Assets;
 use bevy_color::Color;
 use bevy_ecs::{
     component::Component, entity::Entity, reflect::ReflectComponent, resource::Resource,
-    system::ResMut,
 };
 use bevy_image::prelude::*;
 use bevy_log::warn_once;
@@ -627,12 +626,11 @@ fn buffer_dimensions(buffer: &Layout<TextBrush>) -> Vec2 {
     }
 }
 
-/// Discards stale data cached in the font system.
-pub(crate) fn trim_source_cache(mut font_cx: ResMut<FontCx>) {
-    // A trim age of 2 was found to reduce frame time variance vs age of 1 when tested with dynamic text.
-    // See https://github.com/bevyengine/bevy/pull/15037
-    //
-    // We assume only text updated frequently benefits from the shape cache (e.g. animated text, or
-    // text that is dynamically measured for UI).
-    font_cx.source_cache.prune(2, false);
-}
+/// Nothing is discarded: a font read from the system stays read.
+///
+/// mythics-engine patch: a font file let go of here after two frames was read again at the next
+/// change of a text that has a letter of it, under another number, and [`FontAtlasSet`] knows a
+/// font by that number: a new atlas of 512 x 512 for every change of the text, and none ever let
+/// go. A frame counter with one letter its own font lacks took 1 MiB four times a second. What is
+/// kept instead is each system font that was used, once.
+pub(crate) fn trim_source_cache() {}
